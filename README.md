@@ -4,10 +4,11 @@ Multilingual NDR (failed-delivery) recovery agent and operations desk for the De
 Specification: [docs/playbook.md](docs/playbook.md). Discovery note: [docs/discovery.md](docs/discovery.md).
 Phase status and evidence: [PROGRESS.md](PROGRESS.md).
 
-Current state: **P0 baseline + P1 TMS client and ingestion.** Typed async TMS client with a shared
+Current state: **P0 baseline + P1 TMS client and ingestion + P2 operation ledger (re-attempt).** Typed async TMS client with a shared
 per-key rate budget, retries and terminal-error handling; deduplicated NDR ingestion (poll + webhook
 hints) that opens one conversation per event; controllable fake TMS with fault injection; worker.
-No customer messaging or shipment writes from business flows yet (P2+).
+Confirmed re-attempts are written through a durable operation ledger with lost-response recovery.
+No customer chat or evaluator routes yet (P3).
 
 ## TMS ingestion (P1)
 
@@ -36,6 +37,26 @@ docker compose exec api python -m app.cli.tenants stats
 
 The compose `worker` service polls every `POLL_INTERVAL_SECONDS` (default 300). It uses the fake
 TMS unless `TMS_PROVIDER=http` is set in `.env`.
+
+## Operation ledger (P2)
+
+`backend/app/operations.py`. A confirmed proposal version becomes exactly one durable operation
+(unique tenant + NDR + version) whose random UUID is the `Idempotency-Key`. The worker claims a
+lease, re-checks STOP / takeover / consent, persists a pre-write shipment snapshot, then sends the
+stored bytes. Uncertain outcomes (timeout, dropped response, 5xx) are reconciled against the
+shipment timeline: a new matching `REATTEMPT_SCHEDULED` event proves success; no new event means a
+resend with the same key (the TMS deduplicates); anyone else's new event goes to the desk. A
+success reply is written only after verification. Expired leases are recovered on restart.
+
+```
+# Real restart test: fake TMS process + worker killed after commit + recovery worker
+cd backend && .venv/Scripts/python -m pytest -q tests/test_restart.py
+# Live sandbox demo (private tenant): correction, then a labelled client-side lost response
+docker compose exec -e TMS_PROVIDER=http api python -m app.cli.ops reattempt --tenant sandbox-b --slot morning --correct-to afternoon
+docker compose exec -e TMS_PROVIDER=http api python -m app.cli.ops reattempt --tenant sandbox-b --pick FUTURE_DELIVERY_REQUESTED --simulate-lost-response
+# Fake TMS as an HTTP server for demos (fake mode only, 127.0.0.1)
+.venv/Scripts/python -m app.tms.fake_server --port 9100   # then TMS_PROVIDER=fake_http TMS_FAKE_URL=http://127.0.0.1:9100
+```
 
 ## Layout
 
@@ -120,6 +141,8 @@ Validated by `backend/app/config.py`. Check any environment without starting the
 | `TMS_KEY_<NAME>` | none | Per-tenant TMS keys, referenced by name from the `tenants` table. Put them in `.env` or a secret store, never in code |
 | `TEST_DATABASE_URL` | unset (SQLite) | Set to run the backend tests against PostgreSQL (compose and CI do this) |
 | `POLL_INTERVAL_SECONDS` | `300` | Worker poll interval |
+| `TMS_FAKE_URL` | unset | Local fake TMS server for `TMS_PROVIDER=fake_http` (fake mode only; 127.0.0.1, localhost or `fake-tms`) |
+| `OPERATION_LEASE_SECONDS` | `30` | Worker lease on an operation before restart recovery may take it over |
 | `POSTGRES_USER` / `POSTGRES_PASSWORD` / `POSTGRES_DB` | `recoverai` | Compose database service |
 
 TMS keys are per tenant and never belong in configuration files. `.env` is git-ignored; only

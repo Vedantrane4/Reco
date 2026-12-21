@@ -28,7 +28,7 @@ _ENV_NAME = re.compile(r"^TMS_KEY_[A-Z0-9_]{1,40}$")
 SHOW_VALUES = {
     "status", "reason_code", "language", "preferred_language", "next_page", "page", "per_page",
     "total", "serviceable", "event", "type", "slot", "mode", "action", "error", "code", "count",
-    "payment_mode", "attempt_count", "brand",
+    "payment_mode", "attempt_count", "brand", "date", "opted_out", "replayed", "idempotent",
 }
 
 
@@ -126,6 +126,9 @@ async def main(argv: list[str]) -> int:
     n.add_argument("--awb", help="request a specific AWB (undocumented; the sandbox may ignore it)")
     i = sub.add_parser("inspect")
     i.add_argument("--env-var", required=True)
+    pw = sub.add_parser("probe-write", help="one reattempt write + idempotency replay probes on a sandbox AWB")
+    pw.add_argument("--env-var", required=True)
+    pw.add_argument("--awb", required=True)
     lk = sub.add_parser("lookup-awb", help="count NDRs visible to this key for an AWB")
     lk.add_argument("--env-var", required=True)
     lk.add_argument("--awb", required=True)
@@ -157,6 +160,9 @@ async def main(argv: list[str]) -> int:
                 print(f"   requested AWB honoured: {body.get('awb') == args.awb}")
             return 0 if r.is_success else 1
 
+        if args.cmd == "probe-write":
+            return await _probe_write(client, base, headers, args.awb)
+
         if args.cmd == "lookup-awb":
             r = await _request(client, base, "GET", "/v1/ndr", headers=headers, params={"awb": args.awb})
             rows = _first_list(r.json()) if r.is_success else []
@@ -184,6 +190,43 @@ async def main(argv: list[str]) -> int:
                await _request(client, base, "GET", "/v1/pincodes/41102", headers=headers))
         _print("GET /v1/ndr with bad key", await _request(
             client, base, "GET", "/v1/ndr", headers={"Authorization": "Bearer invalid-key-probe"}))
+    return 0
+
+
+async def _probe_write(client: httpx.AsyncClient, base: str, headers: dict, awb: str) -> int:
+    import uuid
+    from datetime import datetime, timedelta
+
+    from app.clock import IST
+
+    today = datetime.now(IST).date()
+    valid = next(today + timedelta(days=d) for d in (2, 1, 3) if (today + timedelta(days=d)).weekday() != 6)
+    too_far = today + timedelta(days=4)
+    sunday = today + timedelta(days=(6 - today.weekday()) % 7 or 7)
+    shipment = "/v1/shipments/" + path_segment(awb)
+    print(f"IST today {today} ({today:%a}); valid {valid} ({valid:%a}); +4 {too_far}; next Sunday {sunday}")
+
+    _print("GET shipment (before)", await _request(client, base, "GET", shipment, headers=headers))
+    key1 = str(uuid.uuid4())
+    body1 = {"date": valid.isoformat(), "slot": "afternoon", "note": "Customer confirmed"}
+    _print("POST reattempt (key1, body1)", await _request(
+        client, base, "POST", shipment + "/reattempt", headers={**headers, "Idempotency-Key": key1}, json=body1))
+    _print("GET shipment (after first write)", await _request(client, base, "GET", shipment, headers=headers))
+    _print("POST reattempt replay (key1, same body1)", await _request(
+        client, base, "POST", shipment + "/reattempt", headers={**headers, "Idempotency-Key": key1}, json=body1))
+    _print("POST reattempt (key1, DIFFERENT body: evening)", await _request(
+        client, base, "POST", shipment + "/reattempt", headers={**headers, "Idempotency-Key": key1},
+        json={**body1, "slot": "evening"}))
+    _print("POST reattempt +4 days (new key)", await _request(
+        client, base, "POST", shipment + "/reattempt", headers={**headers, "Idempotency-Key": str(uuid.uuid4())},
+        json={**body1, "date": too_far.isoformat()}))
+    _print("POST reattempt Sunday (new key)", await _request(
+        client, base, "POST", shipment + "/reattempt", headers={**headers, "Idempotency-Key": str(uuid.uuid4())},
+        json={**body1, "date": sunday.isoformat()}))
+    _print("POST reattempt bad slot (new key)", await _request(
+        client, base, "POST", shipment + "/reattempt", headers={**headers, "Idempotency-Key": str(uuid.uuid4())},
+        json={**body1, "slot": "night"}))
+    _print("GET shipment (final)", await _request(client, base, "GET", shipment, headers=headers))
     return 0
 
 

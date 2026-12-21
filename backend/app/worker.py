@@ -1,13 +1,18 @@
-"""Background worker: polls every tenant's open NDR feed. Shares the DB rate budget with the API.
+"""Background worker. Shares the DB rate budget and the operation ledger with the API.
 
-    python -m app.worker            # loop forever (interval from --interval, default 300 s)
-    python -m app.worker --once     # one poll per tenant, print stats, exit
+    python -m app.worker                 # loop: operations every --ops-interval s, NDR poll every --interval s
+    python -m app.worker --once          # one NDR poll per tenant, print stats, exit
+    python -m app.worker --ops-once      # restart recovery + all due operations once, print outcomes, exit
+
+On start (and every cycle) expired operation leases are recovered, so a crash between a TMS
+commit and recording its result is reconciled against the shipment timeline.
 """
 from __future__ import annotations
 
 import argparse
 import asyncio
 import logging
+import time
 from dataclasses import asdict
 
 from sqlalchemy import select
@@ -45,31 +50,38 @@ async def poll_all(svc: Services, tenant_names: list[str] | None = None) -> dict
 async def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--once", action="store_true")
+    parser.add_argument("--ops-once", action="store_true")
     parser.add_argument("--interval", type=float, default=300.0)
+    parser.add_argument("--ops-interval", type=float, default=2.0)
+    parser.add_argument("--no-poll", action="store_true", help="loop on operations only")
     parser.add_argument("--tenant", action="append")
     args = parser.parse_args(argv)
     settings = get_settings()
     configure_logging(settings.log_level)
     svc = build_services(settings)
     try:
+        if args.ops_once:
+            for op in await svc.operations.run_due():
+                print(f"op {op.id[:8]} {op.status} reason={op.review_reason} attempts={op.attempts}")
+            return 0
+        if args.once:
+            for name, stats in (await poll_all(svc, args.tenant)).items():
+                print(name, asdict(stats) if isinstance(stats, PollStats) else stats)
+            return 0
+        logger.info("worker %s started", svc.worker_id)
+        last_poll = float("-inf")
         while True:
             try:
-                results = await poll_all(svc, args.tenant)
+                await svc.operations.run_due()
+                if not args.no_poll and time.monotonic() - last_poll >= args.interval:
+                    last_poll = time.monotonic()
+                    for name, stats in (await poll_all(svc, args.tenant)).items():
+                        logger.info("poll %s %s", name, asdict(stats) if isinstance(stats, PollStats) else stats)
             except Exception as exc:  # noqa: BLE001 - keep the loop alive; never log details
-                if args.once:
-                    raise
-                logger.error("poll cycle failed: %s", type(exc).__name__)
+                logger.error("worker cycle failed: %s", type(exc).__name__)
                 await asyncio.sleep(min(args.interval, 30.0))
                 continue
-            for name, stats in results.items():
-                summary = asdict(stats) if isinstance(stats, PollStats) else stats
-                if args.once:
-                    print(name, summary)
-                else:
-                    logger.info("poll %s %s", name, summary)
-            if args.once:
-                return 0
-            await asyncio.sleep(args.interval)
+            await asyncio.sleep(args.ops_interval)
     finally:
         await svc.engine.dispose()
 

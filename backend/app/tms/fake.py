@@ -10,8 +10,11 @@ Fault controls (test-only):
   (the lost-response case).
 * ``next_page_override``: force a repeated or backwards ``next_page``.
 * ``enforce_rate_limit``: answer 429 if a key exceeds 30 requests in a rolling 60 s.
-* Server-side idempotency: same key + same body replays the first response with no new
-  effect; same key + different body returns 422 (assumed; confirm in P2).
+* Server-side idempotency (confirmed against the sandbox): a reused key returns the first
+  response with no new effect, even if the body differs.
+* Reattempt validation as the sandbox: IST today..+3, no Sunday (422 BAD_DATE), slot enum
+  (422 BAD_SLOT). Timeline event ``REATTEMPT_SCHEDULED`` with detail ``"<date> <slot>: <note>"``.
+* ``timeline_lag``: hide recent timeline events from readers (delayed visibility).
 
 Data is synthetic only. Never seed it from the private pilot pack.
 """
@@ -39,6 +42,7 @@ class RecordedCall:
     tenant_key_fingerprint: str
     at: datetime
     outcome: str = "ok"
+    hang_seconds: float = 0.0
 
 
 @dataclass
@@ -50,6 +54,8 @@ class Fault:
     headers: dict[str, str] = field(default_factory=dict)
     raise_error: type[Exception] | None = None
     commit_then_drop: bool = False
+    # Real HTTP fake server only: commit, then hold the response this long (lets a test kill the client).
+    hang_seconds: float = 0.0
     times: int = 1
 
     def matches(self, request: httpx.Request) -> bool:
@@ -69,7 +75,7 @@ class FakeTenant:
 
 
 _WRITE_SUFFIXES = {"reattempt", "address", "payment-mode", "rto", "opt-out"}
-_EVENT_NAMES = {  # assumed timeline event names for writes; confirm in P2
+_EVENT_NAMES = {  # REATTEMPT_SCHEDULED confirmed live; the others are assumptions until their phase
     "reattempt": "REATTEMPT_SCHEDULED", "address": "ADDRESS_UPDATED", "payment-mode": "PAYMENT_MODE_CHANGED",
     "rto": "RTO_INITIATED", "opt-out": "OPTED_OUT",
 }
@@ -86,6 +92,11 @@ class FakeTMS:
         self.calls: list[RecordedCall] = []
         self.faults: list[Fault] = []
         self.next_page_override: Callable[[int, int | None], int | None] | None = None
+        self.timeline_lag: timedelta | None = None
+        # Called after a committed write: (api_key, awb, action). Simulates a competing update.
+        self.post_commit_hook: Callable[[str, str, str], None] | None = None
+        # Called after any answered request: (request, response). Test-only observation/injection.
+        self.after_response_hook: Callable[[httpx.Request, httpx.Response], None] | None = None
         self.on_list_page: Callable[[str, int], None] | None = None
 
     # ---- setup helpers (test-only) -------------------------------------------------
@@ -105,6 +116,12 @@ class FakeTMS:
 
     # ---- request handling ----------------------------------------------------------
     def _handle(self, request: httpx.Request) -> httpx.Response:
+        response = self._handle_inner(request)
+        if self.after_response_hook:
+            self.after_response_hook(request, response)
+        return response
+
+    def _handle_inner(self, request: httpx.Request) -> httpx.Response:
         auth = request.headers.get("authorization", "")
         key = auth[7:] if auth.startswith("Bearer ") else ""
         body: Any = None
@@ -137,9 +154,17 @@ class FakeTMS:
             call.outcome = "unauthorized"
             return _error(401, "UNAUTHORIZED")
         response = self._route(self.tenants[key], request, body, call)
+        if call.outcome == "committed" and self.post_commit_hook:
+            m = re.fullmatch(r"/v1/shipments/([^/]+)/([a-z\-]+)", request.url.path)
+            if m:
+                self.post_commit_hook(key, m.group(1), m.group(2))
         if fault and fault.commit_then_drop:
             fault.times -= 1
-            call.outcome = "committed_then_dropped"
+            committed = call.outcome == "committed"
+            call.outcome = "committed_then_dropped" if committed else call.outcome
+            if fault.hang_seconds:
+                call.hang_seconds = fault.hang_seconds
+                return response
             raise httpx.ReadError("injected: response lost after commit", request=request)
         return response
 
@@ -154,7 +179,14 @@ class FakeTMS:
                                              "serviceable": valid and pin in self.serviceable_pincodes})
         if request.method == "GET" and (m := re.fullmatch(r"/v1/shipments/([^/]+)", path)):
             shipment = tenant.shipments.get(m.group(1))
-            return httpx.Response(200, json=shipment) if shipment else _error(404, "NOT_FOUND")
+            if not shipment:
+                return _error(404, "NOT_FOUND")
+            if self.timeline_lag:
+                # Delayed visibility: recent events are not yet visible to readers.
+                cutoff = (self.clock.now() - self.timeline_lag).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+                shipment = dict(shipment, timeline=[e for e in shipment.get("timeline", [])
+                                                    if (e.get("at") or "") <= cutoff])
+            return httpx.Response(200, json=shipment)
         if request.method == "POST" and path == "/v1/webhooks":
             if not isinstance(body, dict) or not isinstance(body.get("url"), str):
                 return _error(422, "INVALID_URL")
@@ -172,18 +204,26 @@ class FakeTMS:
         if shipment is None:
             return _error(404, "NOT_FOUND")
         idem = request.headers.get("idempotency-key")
-        digest = hashlib.sha256(request.content or b"").hexdigest()
         if idem and idem in tenant.idempotency:
-            prev_digest, status, payload = tenant.idempotency[idem]
+            # Sandbox behaviour (confirmed 2026-12-21): a reused key returns the first response
+            # with no new effect, even when the body differs.
+            _, status, payload = tenant.idempotency[idem]
             call.outcome = "replayed"
-            if prev_digest != digest:
-                return _error(422, "IDEMPOTENCY_KEY_REUSED")
             return httpx.Response(status, json=payload)
+        if action == "reattempt":
+            error = self._validate_reattempt(body)
+            if error:
+                call.outcome = "rejected"
+                return _error(422, error)
+        detail = json.dumps(body, sort_keys=True)
+        if action == "reattempt":
+            detail = f"{body.get('date')} {body.get('slot')}: {body.get('note', '')}"
         shipment.setdefault("timeline", []).append(
-            {"at": self.clock.now().isoformat().replace("+00:00", "Z"), "event": _EVENT_NAMES[action],
-             "detail": json.dumps(body, sort_keys=True)})
+            {"at": self.clock.now().isoformat(timespec="milliseconds").replace("+00:00", "Z"),
+             "event": _EVENT_NAMES[action], "detail": detail})
         if action == "reattempt":
             shipment["next_attempt"] = {"date": body.get("date"), "slot": body.get("slot")}
+            shipment["status"] = "REATTEMPT_SCHEDULED"
         elif action == "opt-out":
             shipment["opted_out"] = True
         elif action == "payment-mode":
@@ -191,10 +231,51 @@ class FakeTMS:
         elif action == "address":
             shipment["address"] = dict(body)
         call.outcome = "committed"
-        payload = {"awb": awb, "action": action, "status": "accepted"}
+        # Sandbox success body: a shipment summary.
+        payload = {"awb": awb, "status": shipment.get("status"), "next_attempt": shipment.get("next_attempt"),
+                   "address": shipment.get("address"), "payment_mode": shipment.get("payment_mode"),
+                   "payment_link": None, "opted_out": shipment.get("opted_out", False)}
         if idem:
-            tenant.idempotency[idem] = (digest, 200, payload)
+            tenant.idempotency[idem] = ("", 200, payload)
         return httpx.Response(200, json=payload)
+
+    def _validate_reattempt(self, body: Any) -> str | None:
+        from datetime import date as _date
+
+        from app.clock import to_ist
+
+        if not isinstance(body, dict) or body.get("slot") not in {"morning", "afternoon", "evening"}:
+            return "BAD_SLOT"
+        try:
+            wanted = _date.fromisoformat(str(body.get("date")))
+        except ValueError:
+            return "BAD_DATE"
+        today = to_ist(self.clock.now()).date()
+        if not (today <= wanted <= today + timedelta(days=3)) or wanted.weekday() == 6:
+            return "BAD_DATE"
+        return None
+
+    def apply_direct_reattempt(self, api_key: str, awb: str, date: str, slot: str, note: str) -> None:
+        """Simulate a change made at the TMS by someone else (e.g. an operator), not through our client."""
+        shipment = self.tenant(api_key).shipments[awb]
+        shipment.setdefault("timeline", []).append(
+            {"at": self.clock.now().isoformat(timespec="milliseconds").replace("+00:00", "Z"),
+             "event": "REATTEMPT_SCHEDULED", "detail": f"{date} {slot}: {note}"})
+        shipment["next_attempt"] = {"date": date, "slot": slot}
+
+    def committed_effects(self, api_key: str, awb: str, event: str = "REATTEMPT_SCHEDULED") -> int:
+        """Remote side effects: timeline entries of ``event`` on one shipment."""
+        shipment = self.tenant(api_key).shipments.get(awb) or {}
+        return sum(1 for e in shipment.get("timeline", []) if e.get("event") == event)
+
+    def seed_shipment_from_ndr(self, api_key: str, ndr: dict[str, Any]) -> dict[str, Any]:
+        shipment = {"awb": ndr["awb"], "brand": ndr.get("brand"), "status": "NDR",
+                    "payment_mode": ndr.get("payment_mode"), "cod_amount": ndr.get("cod_amount"),
+                    "address": dict(ndr.get("address") or {}), "next_attempt": None, "opted_out": False,
+                    "timeline": [{"at": ndr.get("attempted_at"), "event": "DELIVERY_FAILED",
+                                  "detail": "synthetic failed attempt"}]}
+        self.tenant(api_key).shipments[ndr["awb"]] = shipment
+        return shipment
 
     def _list_ndr(self, tenant: FakeTenant, request: httpx.Request) -> httpx.Response:
         params = request.url.params

@@ -51,12 +51,31 @@ Bad key → 401 `{"error": {"code": "UNAUTHORIZED", "message": str}}`.
 fields as a list item). An `awb` field in the request is ignored, so two sandbox tenants cannot be
 given the same AWB.
 
-## Not yet confirmed (P2)
+## Re-attempt write (confirmed in P2 with `tms_setup probe-write`, private tenant B)
 
-Write responses (`/reattempt`, `/address`, `/payment-mode`, `/rto`, `/opt-out`), timeline event names
-after each write, accepted `rto.reason` values, Idempotency-Key replay semantics (same key with same
-or different body), and `POST /v1/webhooks` response and `ndr.created` payload shape. The fake TMS
-uses labelled assumptions for these.
+`POST /v1/shipments/{awb}/reattempt` `{"date","slot","note"}` + `Idempotency-Key` → 200
+```
+{"awb": str, "status": "REATTEMPT_SCHEDULED", "next_attempt": {"date": "2026-12-23", "slot": "afternoon"},
+ "address": {...}, "payment_mode": "COD", "payment_link": null, "opted_out": false}
+```
+Shipment timeline gains one entry: `{"at": ISO-8601 ms Z, "event": "REATTEMPT_SCHEDULED",
+"detail": "2026-12-23 afternoon: Customer confirmed"}`.
+
+| Probe | Result |
+|---|---|
+| Same key, same body again | 200, identical body, **no new timeline entry** (server dedup) |
+| Same key, different body (evening) | 200 with the **original** body (afternoon); change silently not applied |
+| Today + 4 (new key) | 422 `{"error":{"code":"BAD_DATE"}}` |
+| Sunday (new key) | 422 `BAD_DATE` |
+| Slot `night` | 422 `BAD_SLOT` |
+
+Consequence: a corrected proposal must use a new operation key; resending the same key is safe
+after an ambiguous outcome. The fake TMS follows this behaviour.
+
+## Not yet confirmed
+
+Write responses and timeline events for `/address`, `/payment-mode`, `/rto`, `/opt-out` (their
+phases), accepted `rto.reason` values, and the `POST /v1/webhooks` response / `ndr.created` payload.
 
 ## Observed reliability
 

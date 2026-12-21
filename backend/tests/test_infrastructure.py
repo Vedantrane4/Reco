@@ -74,7 +74,7 @@ def test_path_segment_encodes_separators() -> None:
 
 # ---- fake TMS -----------------------------------------------------------------------
 def _synthetic_tms() -> FakeTMS:
-    tms = FakeTMS(serviceable_pincodes={"411021"})
+    tms = FakeTMS(clock=FakeClock(datetime(2026, 12, 21, 10, 0, tzinfo=IST)), serviceable_pincodes={"411021"})
     t = tms.tenant("key-tenant-a")
     t.ndrs = [{"ndr_id": f"N{i}", "awb": f"SYN{i:04d}", "status": "open"} for i in range(1, 76)]
     t.shipments["SYN0001"] = {"awb": "SYN0001", "status": "ndr", "timeline": []}
@@ -139,9 +139,10 @@ def test_alembic_upgrade_and_downgrade(tmp_path: Path) -> None:
     command.upgrade(cfg, "head")
     engine = create_engine(f"sqlite:///{db.as_posix()}")
     tables = set(inspect(engine).get_table_names())
-    assert {"alembic_version", "tenants", "ndr_events", "conversations", "rate_reservations", "ops_alerts"} <= tables
+    assert {"alembic_version", "tenants", "ndr_events", "conversations", "rate_reservations", "ops_alerts",
+            "proposals", "operations", "timeline_events", "messages"} <= tables
     with engine.connect() as conn:
-        assert conn.exec_driver_sql("select version_num from alembic_version").scalar() == "0002_ingestion"
+        assert conn.exec_driver_sql("select version_num from alembic_version").scalar() == "0003_operations"
     # The migration matches the ORM models exactly.
     from alembic.autogenerate import compare_metadata
     from alembic.migration import MigrationContext

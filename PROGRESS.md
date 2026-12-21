@@ -2,7 +2,7 @@
 
 - [x] P0 • Establish the baseline (gate passed; GitHub CI run 1 green; unlock time still to be confirmed by the owner)
 - [x] P1 • Build the TMS client (gate passed live; same-AWB-in-two-tenants live part BLOCKED by sandbox, covered by fake test)
-- [ ] P2 • Survive a lost response
+- [x] P2 • Survive a lost response (gate passed: real process restart on fake TMS; live sandbox reconcile via client-side simulated loss)
 - [ ] P3 • Expose the customer flow
 - [ ] P4 • Resolve multilingual cases
 - [ ] P5 • Handle silence and safety
@@ -15,6 +15,55 @@ Phase | Commit | Commands | Passed / failed | Live checks | Blockers | Next step
 ---|---|---|---|---|---|---
 P0 | `bfee2b6`, `11131fb` (pushed to `Vedantrane4/RecoverAI`) | `py tools/audit.py ..\private`; `docker compose up -d --build`; `docker compose exec api alembic upgrade head`; `docker compose exec api pytest -q`; `pytest -q` (local venv); `python -m unittest discover -s tests`; `npm test`; `npm run build`; `APP_MODE=live python -m app.config`; `py tools/check_repo_hygiene.py [--staged]`; clean `git clone` + compose up with no `.env` | Backend 45 passed / 0 failed (local and in container, both in the working tree and a clean clone). Scorer 5 / 0. Frontend 3 / 0, build OK. Live-mode config check exit 1 (expected), fake exit 0. Hygiene: 64 tracked files, 0 findings; injected probe (`.env` + fake key + `.jsonl`) produced 3 findings, exit 1. Health 200 on :8000 and via nginx :8080; readiness 200 with PostgreSQL. GitHub Actions run #1 on `11131fb`: success. | None. No TMS call made in P0 (by design). | Repo is public, created 2026-12-21T12:29:51Z; the owner must confirm this is after the official unlock. | — |
 P1 | see git log (P1 commit) | `pytest -q` (SQLite, local); `docker compose exec api pytest -q` (PostgreSQL via `TEST_DATABASE_URL`); `alembic upgrade head` (0002); `python -m app.cli.tms_setup create-tenant` ×2 / `inspect` / `create-ndr` / `lookup-awb`; `python -m app.cli.tenants add` ×2; `TMS_PROVIDER=http python -m app.worker --once` ×3; psql count queries; scorer, frontend, live-mode check, hygiene | Backend 85 passed / 0 failed on SQLite and 85 / 0 on PostgreSQL 16. Scorer 5 / 0. Frontend 3 / 0, build OK. Live-mode config exit 1. | Two private sandbox tenants (A, B). Poll 1: A and B each 40 pages, 2,000 events, 2,000 conversations, 138 s total, no 429. Synthetic NDR created in B; B re-poll: 41 pages, 2,001 records, new events 1, new conversations 1, two HTTP 500s retried. A re-poll: 40 pages, new events 0, new conversations 0, five HTTP 500s retried. Final DB: A 2,000/2,000, B 2,001/2,001 events/conversations, 0 events without exactly one conversation, 0 cross-tenant rows, 0 alerts. Live isolation: B's key sees 0 records for A's AWB (A's key sees 1). No `Bearer`/key in logs. | Sandbox ignores a requested AWB, so "same AWB in two tenants" can only be shown with the fake TMS (test passes). Webhook registration not exercised live: needs a public HTTPS URL (P7 deployment). | P2 • operation ledger and lost-response recovery. |
+
+P2 | see git log (P2 commit) | `pytest -q` (SQLite, local); `docker compose exec api pytest -q` (PostgreSQL); `alembic upgrade head` (0003); `pytest tests/test_restart.py`; `tms_setup probe-write` (sandbox B); `app.cli.ops reattempt` ×2 with `TMS_PROVIDER=http` (sandbox B); scorer; frontend; live-mode check; hygiene | Backend 110 passed / 0 failed on SQLite and 110 / 0 on PostgreSQL 16. Scorer 5 / 0. Frontend 3 / 0, build OK. Live-mode config exit 1; `fake_http` refused in live mode. | Probe on sandbox B: write 200 + `REATTEMPT_SCHEDULED` timeline entry; same key + same body → no new entry; same key + different body → original returned, change not applied; +4 days and Sunday → 422 `BAD_DATE`; bad slot → 422 `BAD_SLOT`. Ledger run 1 (correction): v1 morning superseded, v2 afternoon confirmed, 1 new remote `REATTEMPT_SCHEDULED`, 1 verified reply. Ledger run 2 (response discarded client-side after a real commit): `operation.unknown` → reconciled from the real timeline (1 new matching event, no resend) → SUCCEEDED, 1 verified reply. | Live fault injection into the hosted TMS is avoided by design; the restart gate runs on the fake TMS HTTP server. | P3 • evaluator routes and customer chat on the same service. |
+
+### P2 details
+
+**Changed paths:** `backend/app/{operations,rules,templates}.py`, `backend/app/models.py` (proposals, operations,
+timeline_events, messages; conversation owner/opted_out), `backend/migrations/versions/0003_operations.py`,
+`backend/app/tms/{fake,fake_server,client,destinations}.py`, `backend/app/{config,services,worker}.py`,
+`backend/app/cli/{ops,tms_setup}.py`, `backend/tests/{test_operations,test_restart,test_config,test_infrastructure}.py`,
+`docs/tms-contract.md`, `README.md`.
+
+**Gate (playbook P2):**
+
+| Requirement | Evidence | Result |
+|---|---|---|
+| Real application restart after a fake TMS commit | `test_restart.py`: fake TMS HTTP process; worker #1 subprocess dispatches, TMS commits and withholds the response; worker #1 is hard-killed with the operation `DISPATCHING`; after the 3 s lease, worker #2 (`--ops-once`) logs `recovered 1 operations`, reconciles from the timeline and reports `SUCCEEDED` | PASS |
+| Remote side effects = 1 | Same test: fake TMS `REATTEMPT_SCHEDULED` entries = 1, POST writes = 1 (no resend) | PASS |
+| Distinct operation keys = 1 | Same test: Idempotency-Keys seen by the TMS = `[op.id]` | PASS |
+| Success messages = 1 | Same test: `reattempt.verified` messages = 1, `operation.verified` timeline events = 1 | PASS |
+| Disconnect before commit | `test_disconnect_before_commit_is_resent_with_same_key`: `not_sent`, no message, resent after backoff with the same key, effects 1 | PASS |
+| Delayed visibility | `test_delayed_visibility_resend_is_deduplicated_by_the_tms`: timeline hidden 60 s, resend with the same key is replayed by the TMS, effects 1 | PASS |
+| Competing operator update | `test_competing_update_after_our_commit_goes_to_review` (superseded) and `..._without_our_commit_is_a_conflict`: NEEDS_REVIEW, desk alert, review reply, no success claim, no resend | PASS |
+
+**Other evidence:** a correction creates vN+1 and the old version can't be confirmed (Hinglish fixture:
+only afternoon written, reply "23 December ka afternoon slot book ho gaya hai."). A bare yes with no
+proposal makes 0 writes (challenge 32). Two concurrent yes turns produce 1 operation and 1 booking
+(challenge 02). Two workers can't both dispatch (lease). Consent is re-validated after IST midnight
+(challenge 15). +4 days, the past and Sunday are refused before any write (challenges 04, 14). An old
+booking matching the proposed slot isn't treated as success (challenge 27). STOP or takeover after
+confirmation cancels before the send with 0 writes. STOP after an ambiguous send never resends and goes
+to the desk without messaging the customer. Expired leases are recovered both before and after the send.
+A TMS 422 fails honestly with a "rejected" reply. The migration matches the models.
+
+**Decisions and assumptions:**
+- Same-day slots are allowed (the sandbox accepts today). The cut-off is an open operations question.
+- Reply templates exist for English and Hinglish only. Hindi and Tamil fall back to English until P4,
+  which needs native review.
+- The guards use `conversations.owner` / `opted_out`. P5 adds durable opt-out records and P6 the takeover UI.
+- `GuardError` codes (`stale_proposal`, `no_proposal`, `sunday`, …) are what P3/P4 turn into customer replies.
+
+**Remaining risks:**
+- Correctness against courier duplicates relies on the TMS honouring Idempotency-Key. This was confirmed
+  live for the same key, and a reused key with a different body is silently ignored, so each correction
+  always gets a new key.
+- The compose dev worker runs in fake mode, but the dev DB holds the two sandbox tenants, so each
+  5-minute poll logs `auth_failed` plus an alert. Set `TMS_PROVIDER=http` in `.env` to poll the sandbox,
+  or remove those tenants.
+- The live runs used AWBs in private tenant B. One of them was already booked by the P2 probe, which the
+  ledger correctly treated as prior state.
 
 ### P1 details
 

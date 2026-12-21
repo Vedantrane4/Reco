@@ -85,10 +85,12 @@ class TMSClient:
         timeout: float = 10.0,
         retry: RetryPolicy = RetryPolicy(),
         rng: Callable[[], float] = random.random,
+        allow_local_fake: bool = False,
     ) -> None:
         if not api_key:
             raise ValueError("api_key required")
-        build_tms_url(base_url, "/v1/ndr")  # validates the destination once up front
+        self._local = allow_local_fake
+        build_tms_url(base_url, "/v1/ndr", allow_local_fake=allow_local_fake)  # validate once up front
         self._base = base_url
         self._fp = key_fingerprint(api_key)
         self._limiter = limiter
@@ -102,6 +104,9 @@ class TMSClient:
             headers={"Authorization": f"Bearer {api_key}", "Accept": "application/json"},
             follow_redirects=False,
         )
+
+    def _url(self, path: str) -> str:
+        return build_tms_url(self._base, path, allow_local_fake=self._local)
 
     @property
     def key_fingerprint(self) -> str:
@@ -136,7 +141,7 @@ class TMSClient:
         return _parse(Pincode, body, "/v1/pincodes/{pincode}")
 
     async def _read(self, path: str, route: str, params: dict | None, priority: Priority) -> Any:
-        url = build_tms_url(self._base, path)
+        url = self._url(path)
         started = self._clock.now()
         last = "none"
         for attempt in range(1, self._retry.max_attempts + 1):
@@ -178,7 +183,7 @@ class TMSClient:
         if not idempotency_key or len(idempotency_key) > 128:
             raise ValueError("idempotency_key required")
         route = "/v1/shipments/{awb}/" + action
-        url = build_tms_url(self._base, f"/v1/shipments/{path_segment(awb)}/{action}")
+        url = self._url(f"/v1/shipments/{path_segment(awb)}/{action}")
         headers = {"Idempotency-Key": idempotency_key, "Content-Type": "application/json"}
         attempts = 0
         while True:
@@ -211,7 +216,7 @@ class TMSClient:
     async def register_webhook(self, url: str) -> int:
         """POST /v1/webhooks once. Returns the HTTP status; the URL (with its token) is never logged."""
         await self._limiter.acquire(self._fp, "interactive")
-        response = await self._http.post(build_tms_url(self._base, "/v1/webhooks"), content=encode_body({"url": url}),
+        response = await self._http.post(self._url("/v1/webhooks"), content=encode_body({"url": url}),
                                          headers={"Content-Type": "application/json"})
         logger.info("tms POST /v1/webhooks -> %d", response.status_code)
         return response.status_code
