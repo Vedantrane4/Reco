@@ -109,13 +109,16 @@ async def test_fake_tms_isolates_tenants_and_rejects_unknown_keys() -> None:
     assert all("key-tenant" not in c.tenant_key_fingerprint for c in tms.calls)
 
 
-async def test_fake_tms_pincode_lookup() -> None:
+async def test_fake_tms_pincode_lookup_matches_sandbox_shape() -> None:
     tms = _synthetic_tms()
     async with httpx.AsyncClient(transport=tms.transport, base_url=BASE,
                                  headers={"Authorization": "Bearer key-tenant-a"}) as c:
-        assert (await c.get("/v1/pincodes/411021")).json()["serviceable"] is True
+        assert (await c.get("/v1/pincodes/411021")).json() == {"pincode": "411021", "valid": True, "serviceable": True}
         assert (await c.get("/v1/pincodes/110001")).json()["serviceable"] is False
-        assert (await c.get("/v1/pincodes/41102")).status_code == 422
+        five = await c.get("/v1/pincodes/41102")
+        assert five.status_code == 200 and five.json() == {"pincode": "41102", "valid": False, "serviceable": False}
+        unauth = await c.get("/v1/ndr", headers={"Authorization": "Bearer nope"})
+        assert unauth.status_code == 401 and unauth.json()["error"]["code"] == "UNAUTHORIZED"
 
 
 # ---- fake model ---------------------------------------------------------------------
@@ -135,8 +138,20 @@ def test_alembic_upgrade_and_downgrade(tmp_path: Path) -> None:
     cfg.attributes["configure_logger"] = False
     command.upgrade(cfg, "head")
     engine = create_engine(f"sqlite:///{db.as_posix()}")
-    assert "alembic_version" in inspect(engine).get_table_names()
+    tables = set(inspect(engine).get_table_names())
+    assert {"alembic_version", "tenants", "ndr_events", "conversations", "rate_reservations", "ops_alerts"} <= tables
     with engine.connect() as conn:
-        assert conn.exec_driver_sql("select version_num from alembic_version").scalar() == "0001_baseline"
+        assert conn.exec_driver_sql("select version_num from alembic_version").scalar() == "0002_ingestion"
+    # The migration matches the ORM models exactly.
+    from alembic.autogenerate import compare_metadata
+    from alembic.migration import MigrationContext
+
+    import app.models  # noqa: F401
+    from app.db import Base
+
+    with engine.connect() as conn:
+        diff = compare_metadata(MigrationContext.configure(conn), Base.metadata)
+    assert diff == []
     command.downgrade(cfg, "base")
+    assert set(inspect(engine).get_table_names()) == {"alembic_version"}
     engine.dispose()

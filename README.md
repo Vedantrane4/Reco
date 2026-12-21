@@ -4,8 +4,38 @@ Multilingual NDR (failed-delivery) recovery agent and operations desk for the De
 Specification: [docs/playbook.md](docs/playbook.md). Discovery note: [docs/discovery.md](docs/discovery.md).
 Phase status and evidence: [PROGRESS.md](PROGRESS.md).
 
-Current state: **P0 baseline only.** Scaffold, configuration validation, health routes, fake
-clock / TMS / model, migrations baseline and CI. No business logic yet.
+Current state: **P0 baseline + P1 TMS client and ingestion.** Typed async TMS client with a shared
+per-key rate budget, retries and terminal-error handling; deduplicated NDR ingestion (poll + webhook
+hints) that opens one conversation per event; controllable fake TMS with fault injection; worker.
+No customer messaging or shipment writes from business flows yet (P2+).
+
+## TMS ingestion (P1)
+
+| Piece | Path |
+|---|---|
+| Client (retries, Retry-After, write outcomes) | `backend/app/tms/client.py` |
+| Shared rate budget (30 / rolling 60 s per key, 5 slots reserved for interactive) | `backend/app/tms/ratelimit.py` |
+| Ingestion (upsert on tenant + ndr_id, one conversation per event, page guards) | `backend/app/ingest.py` |
+| Fake TMS (sandbox shapes, faults, lost write responses, server dedup) | `backend/app/tms/fake.py` |
+| Confirmed sandbox contract | `docs/tms-contract.md` |
+| Worker | `backend/app/worker.py` (compose service `worker`) |
+
+Live setup against the sandbox (explicit, never at app start). Keys go to the git-ignored `.env`
+and are never printed:
+
+```
+cd backend
+.venv/Scripts/python -m app.cli.tms_setup create-tenant --name <unique-name> --env-var TMS_KEY_DEMO
+.venv/Scripts/python -m app.cli.tms_setup inspect --env-var TMS_KEY_DEMO          # redacted shapes
+cd ..
+docker compose up -d --force-recreate api worker                                 # reload .env
+docker compose exec api python -m app.cli.tenants add --name sandbox-a --key-ref TMS_KEY_DEMO
+docker compose exec -e TMS_PROVIDER=http api python -m app.worker --once         # one live poll
+docker compose exec api python -m app.cli.tenants stats
+```
+
+The compose `worker` service polls every `POLL_INTERVAL_SECONDS` (default 300). It uses the fake
+TMS unless `TMS_PROVIDER=http` is set in `.env`.
 
 ## Layout
 
@@ -34,7 +64,8 @@ docker compose exec api pytest -q
 |---|---|---|
 | web (nginx, single origin) | http://127.0.0.1:8080 | Serves the UI and proxies `/api/*` to the API |
 | api (FastAPI / uvicorn) | http://127.0.0.1:8000 | `/api/health`, `/api/health/ready`, `/api/docs` (fake mode only) |
-| db (PostgreSQL 16) | not published | `docker compose exec db psql -U recoverai` |
+| db (PostgreSQL 16) | not published | `docker compose exec db psql -U recoverai`; tests use `recoverai_test` |
+| worker | none | NDR polling loop |
 
 Ports bind to 127.0.0.1 only.
 
@@ -86,6 +117,9 @@ Validated by `backend/app/config.py`. Check any environment without starting the
 | `SESSION_SECRET` | empty | Required, ≥ 32 characters |
 | `ALLOWED_ORIGINS` | empty (same origin) | Required, explicit `https://` origins, no wildcards |
 | `ENABLE_EVAL_ENDPOINTS` | `false` | Enable only on the judging deployment |
+| `TMS_KEY_<NAME>` | none | Per-tenant TMS keys, referenced by name from the `tenants` table. Put them in `.env` or a secret store, never in code |
+| `TEST_DATABASE_URL` | unset (SQLite) | Set to run the backend tests against PostgreSQL (compose and CI do this) |
+| `POLL_INTERVAL_SECONDS` | `300` | Worker poll interval |
 | `POSTGRES_USER` / `POSTGRES_PASSWORD` / `POSTGRES_DB` | `recoverai` | Compose database service |
 
 TMS keys are per tenant and never belong in configuration files. `.env` is git-ignored; only
@@ -96,7 +130,8 @@ TMS keys are per tenant and never belong in configuration files. `.env` is git-i
 - Every response carries `X-Request-ID` (a safe inbound value is reused, otherwise generated).
 - Errors return `{"error": {"code", "message", "request_id"}}`. Unhandled exceptions log only the
   exception type and route; validation errors list field locations, never submitted values.
-- Access logs and HTTP client debug logs are disabled so query strings, headers and bodies are not logged.
+- Access logs, HTTP client logs and database driver logs are held at WARNING so query strings,
+  headers, bodies and SQL parameters (protected customer fields) are not logged, even at DEBUG.
 - TMS URLs are built only from the configured base plus a relative `/v1/` path.
 - Live mode refuses a fake clock or injected TMS transport.
 
