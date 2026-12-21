@@ -1,0 +1,47 @@
+# Raw pilot pack and anything derived from it. Never commit.
+private/
+*.jsonl
+!tests/fixtures/**/*.synthetic.jsonl
+predictions*.jsonl
+transcripts/
+traces/
+*.har
+*cost*export*
+*.csv.bak
+
+# Secrets and local configuration
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+secrets/
+
+# Local databases
+*.db
+*.sqlite
+*.sqlite3
+pgdata/
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+*.egg-info/
+
+# Node
+node_modules/
+frontend/dist/
+*.tsbuildinfo
+
+# OS / editor
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/

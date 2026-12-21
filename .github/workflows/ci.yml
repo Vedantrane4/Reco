@@ -1,0 +1,81 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  backend:
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: backend
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: recoverai
+          POSTGRES_PASSWORD: recoverai
+          POSTGRES_DB: recoverai
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U recoverai" --health-interval 3s --health-timeout 3s --health-retries 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - run: pip install -r requirements-dev.txt
+      - name: Unit tests (fake mode, no paid services)
+        run: pytest -q
+      - name: Migrations against PostgreSQL
+        env:
+          DATABASE_URL: postgresql+asyncpg://recoverai:recoverai@localhost:5432/recoverai
+        run: |
+          alembic upgrade head
+          alembic downgrade base
+          alembic upgrade head
+      - name: Live mode must fail closed on missing configuration
+        env:
+          APP_MODE: live
+        run: |
+          if python -m app.config; then
+            echo "::error::live mode accepted missing configuration"; exit 1
+          fi
+      - name: Fake mode configuration is valid
+        run: python -m app.config
+
+  scorer:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - run: python -m unittest discover -s tests -v
+
+  frontend:
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - run: npm ci
+      - run: npm run build
+      - run: npm test
+
+  hygiene:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: No raw pilot data or secrets tracked
+        run: python tools/check_repo_hygiene.py

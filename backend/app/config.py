@@ -1,0 +1,140 @@
+"""Typed, validated configuration.
+
+Fake mode needs nothing external. Live mode refuses to start unless every value it
+needs is present and safe. Run ``python -m app.config`` to validate the current
+environment without starting the server (CI uses this to prove live mode fails closed).
+"""
+from __future__ import annotations
+
+import sys
+from functools import lru_cache
+from typing import Literal
+from urllib.parse import urlsplit
+
+from pydantic import Field, SecretStr, ValidationError, field_validator, model_validator
+from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
+from typing_extensions import Annotated
+
+# The only TMS host keys may ever be sent to: the sandbox named in the task statement.
+# The pilot pack README names a different host; it is deliberately not listed here.
+ALLOWED_TMS_HOSTS: frozenset[str] = frozenset({"d2fx6o52qv8n2b.cloudfront.net"})
+
+MIN_SECRET_LENGTH = 32
+
+
+class Settings(BaseSettings):
+    model_config = SettingsConfigDict(
+        env_file=None, extra="ignore", case_sensitive=False, frozen=True
+    )
+
+    app_mode: Literal["fake", "live"] = "fake"
+    log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR"] = "INFO"
+
+    database_url: str = "sqlite+aiosqlite:///./recoverai-local.db"
+
+    tms_provider: Literal["fake", "http"] = "fake"
+    tms_base_url: str = "https://d2fx6o52qv8n2b.cloudfront.net"
+    tms_timeout_seconds: float = Field(default=10.0, gt=0, le=60)
+
+    model_provider: Literal["fake", "openai", "anthropic", "bedrock"] = "fake"
+    model_api_key: SecretStr | None = None
+
+    session_secret: SecretStr | None = None
+    allowed_origins: Annotated[list[str], NoDecode] = Field(default_factory=list)
+
+    enable_eval_endpoints: bool = False
+
+    @field_validator("allowed_origins", mode="before")
+    @classmethod
+    def _split_origins(cls, value: object) -> object:
+        if isinstance(value, str):
+            return [item.strip() for item in value.split(",") if item.strip()]
+        return value
+
+    @field_validator("allowed_origins")
+    @classmethod
+    def _explicit_origins(cls, value: list[str]) -> list[str]:
+        for origin in value:
+            if origin == "*" or "*" in origin:
+                raise ValueError("wildcard origins are not allowed")
+            parts = urlsplit(origin)
+            if parts.scheme not in {"http", "https"} or not parts.netloc or parts.path not in {"", "/"}:
+                raise ValueError("origins must be scheme://host[:port]")
+        return [o.rstrip("/") for o in value]
+
+    @field_validator("model_api_key", "session_secret", mode="before")
+    @classmethod
+    def _blank_is_none(cls, value: object) -> object:
+        if isinstance(value, str) and not value.strip():
+            return None
+        return value
+
+    @field_validator("tms_base_url")
+    @classmethod
+    def _allowed_tms_host(cls, value: str) -> str:
+        parts = urlsplit(value)
+        if parts.scheme != "https":
+            raise ValueError("TMS_BASE_URL must use https")
+        if parts.hostname not in ALLOWED_TMS_HOSTS:
+            raise ValueError("TMS_BASE_URL host is not an allowed TMS destination")
+        if parts.username or parts.password or parts.query or parts.fragment:
+            raise ValueError("TMS_BASE_URL must not contain credentials, query or fragment")
+        if parts.port not in (None, 443):
+            raise ValueError("TMS_BASE_URL must use the default https port")
+        return value.rstrip("/")
+
+    @model_validator(mode="after")
+    def _live_requirements(self) -> "Settings":
+        if self.model_provider != "fake" and self.model_api_key is None:
+            raise ValueError("MODEL_API_KEY is required when MODEL_PROVIDER is not fake")
+        if self.app_mode != "live":
+            return self
+        problems: list[str] = []
+        if self.tms_provider != "http":
+            problems.append("TMS_PROVIDER must be http in live mode")
+        if not self.database_url.startswith("postgresql"):
+            problems.append("DATABASE_URL must be a PostgreSQL URL in live mode")
+        secret = self.session_secret.get_secret_value() if self.session_secret else ""
+        if len(secret) < MIN_SECRET_LENGTH:
+            problems.append(f"SESSION_SECRET must be at least {MIN_SECRET_LENGTH} characters in live mode")
+        if not self.allowed_origins:
+            problems.append("ALLOWED_ORIGINS must list explicit origins in live mode")
+        elif any(not o.startswith("https://") for o in self.allowed_origins):
+            problems.append("ALLOWED_ORIGINS must be https in live mode")
+        if problems:
+            raise ValueError("; ".join(problems))
+        return self
+
+    @property
+    def is_fake(self) -> bool:
+        return self.app_mode == "fake"
+
+
+@lru_cache(maxsize=1)
+def get_settings() -> Settings:
+    return Settings()
+
+
+def describe_errors(exc: ValidationError) -> list[str]:
+    """Error summary that never echoes submitted values (they may be secrets)."""
+    out = []
+    for err in exc.errors(include_input=False, include_url=False):
+        loc = ".".join(str(p) for p in err["loc"]) or "settings"
+        out.append(f"{loc}: {err['msg']}")
+    return out
+
+
+def main() -> int:
+    try:
+        settings = Settings()
+    except ValidationError as exc:
+        print("Configuration invalid:", file=sys.stderr)
+        for line in describe_errors(exc):
+            print(f"  - {line}", file=sys.stderr)
+        return 1
+    print(f"Configuration valid (mode={settings.app_mode}, tms={settings.tms_provider}, model={settings.model_provider})")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
