@@ -41,6 +41,9 @@ class Settings(BaseSettings):
     tms_timeout_seconds: float = Field(default=10.0, gt=0, le=60)
 
     operation_lease_seconds: float = Field(default=30.0, ge=1, le=600)
+    # Evaluator conversation IDs (and the encrypted key they reference) and customer chat links expire.
+    eval_session_hours: float = Field(default=24.0, gt=0, le=168)
+    web_session_hours: float = Field(default=24.0, gt=0, le=168)
 
     model_provider: Literal["fake", "openai", "anthropic", "bedrock"] = "fake"
     model_api_key: SecretStr | None = None

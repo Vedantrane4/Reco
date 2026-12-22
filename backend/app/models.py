@@ -25,8 +25,16 @@ class Tenant(Base):
 
     id: Mapped[str] = mapped_column(String(32), primary_key=True, default=new_id)
     name: Mapped[str] = mapped_column(String(120), unique=True)
-    # Name of the environment variable / secret holding the TMS key. The key itself is not stored.
-    key_ref: Mapped[str] = mapped_column(String(64))
+    # configured: key in a named secret (key_ref). evaluator: key supplied by an evaluator call,
+    # stored encrypted (key_ciphertext) and usable only until credential_expires_at.
+    kind: Mapped[str] = mapped_column(String(16), default="configured", server_default="configured")
+    # Which TMS this tenant's data lives in (fake | fake_http | http). A process only touches
+    # tenants whose data_source matches its own TMS_PROVIDER, so synthetic and live data never mix.
+    data_source: Mapped[str] = mapped_column(String(16), default="fake", server_default="fake")
+    # Name of the environment variable / secret holding the TMS key (configured tenants).
+    key_ref: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    key_ciphertext: Mapped[str | None] = mapped_column(Text, nullable=True)
+    credential_expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     # Non-reversible fingerprint used to scope the shared rate budget per key.
     key_fingerprint: Mapped[str] = mapped_column(String(64), unique=True)
     # SHA-256 of the unguessable webhook path token.
@@ -74,6 +82,22 @@ class Conversation(Base):
     # "bot" or "operator:<id>". Automation acts only while the bot owns the conversation.
     owner: Mapped[str] = mapped_column(String(64), default="bot", server_default="bot")
     opted_out: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false())
+    # Normalised collected fields (e.g. {"date": ..., "slot": ...}) plus clarification counters.
+    draft: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
+
+
+class ChatSession(Base):
+    """Opaque, expiring handle to a conversation. Evaluator conversation IDs and customer chat
+    links are both sessions; the token is never derived from the conversation or the key."""
+
+    __tablename__ = "chat_sessions"
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)  # secrets.token_urlsafe(32)
+    tenant_id: Mapped[str] = mapped_column(ForeignKey("tenants.id", ondelete="CASCADE"), index=True)
+    conversation_id: Mapped[str] = mapped_column(ForeignKey("conversations.id", ondelete="CASCADE"), index=True)
+    channel: Mapped[str] = mapped_column(String(16))  # eval | web
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
 
 
 class Proposal(Base):

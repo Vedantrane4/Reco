@@ -10,14 +10,16 @@ from datetime import timedelta
 import httpx
 from sqlalchemy.ext.asyncio import AsyncEngine, async_sessionmaker
 
+from app.chat import ChatService
 from app.clock import Clock, SystemClock
 from app.config import Settings
+from app.crypto import FAKE_MODE_DEV_SECRET, KeyBox
 from app.db import make_engine, make_sessionmaker
 from app.ingest import IngestionService
 from app.llm.fake import FakeModel, IntentModel
 from app.models import Tenant
 from app.operations import OperationPolicy, OperationService
-from app.secrets import KeyResolver
+from app.secrets import KeyResolver, MissingSecret
 from app.tms.client import RetryPolicy, TMSClient
 from app.tms.fake import FakeTMS
 from app.tms.ratelimit import DbRateLimiter, Sleeper
@@ -43,16 +45,43 @@ class Services:
 
     worker_id: str = field(default_factory=lambda: f"{socket.gethostname()}-{os.getpid()}")
     operations: OperationService = field(init=False)
+    chat: ChatService = field(init=False)
+    keybox: KeyBox = field(init=False)
 
     def __post_init__(self) -> None:
+        secret = self.settings.session_secret.get_secret_value() if self.settings.session_secret else None
+        if secret is None and self.settings.app_mode == "live":
+            raise RuntimeError("SESSION_SECRET is required in live mode")
+        self.keybox = KeyBox(secret or FAKE_MODE_DEV_SECRET)
         self.limiter = DbRateLimiter(self.sessionmaker, self.clock, self.sleeper)
         self.ingestion = IngestionService(self.sessionmaker, self.clock)
         self.operations = OperationService(
             self.sessionmaker, self.clock, self.tms_client, worker_id=self.worker_id,
-            policy=OperationPolicy(lease=timedelta(seconds=self.settings.operation_lease_seconds)))
+            policy=OperationPolicy(lease=timedelta(seconds=self.settings.operation_lease_seconds)),
+            data_source=self.data_source)
+        self.chat = ChatService(
+            self.sessionmaker, self.clock, self.operations, self.ingestion, self.tms_client_for_key, self.keybox,
+            data_source=self.data_source,
+            eval_session_ttl=timedelta(hours=self.settings.eval_session_hours),
+            web_session_ttl=timedelta(hours=self.settings.web_session_hours),
+            credential_ttl=timedelta(hours=self.settings.eval_session_hours))
+
+    @property
+    def data_source(self) -> str:
+        """Tenants and operations this process may touch: only those of its own TMS provider."""
+        return self.settings.tms_provider
 
     def tms_client(self, tenant: Tenant) -> TMSClient:
-        return self.tms_client_for_key(self.keys.resolve(tenant.key_ref))
+        if tenant.data_source != self.data_source:
+            raise MissingSecret("tenant belongs to a different TMS data source")
+        if tenant.kind == "evaluator":
+            expires = tenant.credential_expires_at
+            if expires is not None and expires.tzinfo is None:
+                expires = expires.replace(tzinfo=self.clock.now().tzinfo)
+            if not tenant.key_ciphertext or expires is None or expires <= self.clock.now():
+                raise MissingSecret("evaluator credential expired")
+            return self.tms_client_for_key(self.keybox.open(tenant.key_ciphertext))
+        return self.tms_client_for_key(self.keys.resolve(tenant.key_ref or ""))
 
     def tms_client_for_key(self, api_key: str) -> TMSClient:
         return TMSClient(

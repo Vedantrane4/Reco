@@ -95,7 +95,7 @@ async def test_worker_killed_after_tms_commit_recovers_exactly_once(tmp_path: Pa
     svc = build_services(settings, SystemClock(), keys=KeyResolver({"TMS_KEY_RESTART": KEY}))
     async with svc.sessionmaker() as s, s.begin():
         tenant = Tenant(name="restart", key_ref="TMS_KEY_RESTART", key_fingerprint=key_fingerprint(KEY),
-                        created_at=svc.clock.now())
+                        data_source="fake_http", created_at=svc.clock.now())
         s.add(tenant)
     async with svc.tms_client(tenant) as c:
         stats = await svc.ingestion.poll(tenant, c)

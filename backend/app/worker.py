@@ -30,7 +30,10 @@ logger = logging.getLogger("recoverai.worker")
 
 async def poll_all(svc: Services, tenant_names: list[str] | None = None) -> dict[str, PollStats | str]:
     async with svc.sessionmaker() as session:
-        query = select(Tenant).order_by(Tenant.name)
+        # Only configured tenants of this process's TMS. Evaluator tenants are never bulk-polled:
+        # that would spend the evaluator's own rate budget on 2,000 records.
+        query = select(Tenant).where(Tenant.kind == "configured", Tenant.data_source == svc.data_source) \
+            .order_by(Tenant.name)
         if tenant_names:
             query = query.where(Tenant.name.in_(tenant_names))
         tenants = (await session.execute(query)).scalars().all()

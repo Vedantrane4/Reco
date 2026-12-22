@@ -85,12 +85,14 @@ def _entry_fp(entry: Any) -> str:
 class OperationService:
     def __init__(self, sessionmaker: async_sessionmaker, clock: Clock,
                  client_factory: Callable[[Tenant], TMSClient], *, worker_id: str,
-                 policy: OperationPolicy = OperationPolicy()) -> None:
+                 policy: OperationPolicy = OperationPolicy(), data_source: str | None = None) -> None:
         self._sm = sessionmaker
         self._clock = clock
         self._client_factory = client_factory
         self.worker_id = worker_id
         self.policy = policy
+        # When set, recovery and the due-queue only touch tenants of this TMS data source.
+        self.data_source = data_source
 
     # ---- locking ----------------------------------------------------------------------
     @asynccontextmanager
@@ -215,7 +217,11 @@ class OperationService:
         op, tenant, blocked = await self._load_for_send(op_id)
         if blocked:
             return await self._cancel_or_review(op, blocked)
-        async with self._client_factory(tenant) as client:
+        try:
+            factory_client = self._client_factory(tenant)
+        except LookupError:
+            return await self._review(op, "credential_unavailable", {})
+        async with factory_client as client:
             if op.pre_snapshot is None:
                 try:
                     shipment = await client.get_shipment(op.awb)
@@ -234,7 +240,11 @@ class OperationService:
         if not await self._claim(op_id, "UNKNOWN", count_attempt=False):
             return await self.get(op_id)
         op, tenant, blocked = await self._load_for_send(op_id)
-        async with self._client_factory(tenant) as client:
+        try:
+            factory_client = self._client_factory(tenant)
+        except LookupError:
+            return await self._review(op, "unverified_credential_unavailable", {})
+        async with factory_client as client:
             try:
                 shipment = await client.get_shipment(op.awb)
             except TMSError as exc:
@@ -258,14 +268,15 @@ class OperationService:
     async def recover(self) -> int:
         """Restart recovery: expired DISPATCHING leases become UNKNOWN (maybe sent) or PENDING (not sent)."""
         now = self._clock.now()
+        scope = self._tenant_scope()
         async with self._sm() as session, session.begin():
             sent = await session.execute(update(Operation).where(
-                Operation.status == "DISPATCHING", Operation.lease_expires_at < now,
+                Operation.status == "DISPATCHING", Operation.lease_expires_at < now, *scope,
                 Operation.dispatched_at.is_not(None)).values(status="UNKNOWN", lease_owner=None,
                                                             lease_expires_at=None, next_check_at=None,
                                                             updated_at=now))
             unsent = await session.execute(update(Operation).where(
-                Operation.status == "DISPATCHING", Operation.lease_expires_at < now,
+                Operation.status == "DISPATCHING", Operation.lease_expires_at < now, *scope,
                 Operation.dispatched_at.is_(None)).values(status="PENDING", lease_owner=None,
                                                          lease_expires_at=None, updated_at=now))
             recovered = sent.rowcount + unsent.rowcount
@@ -278,10 +289,15 @@ class OperationService:
         now = self._clock.now()
         async with self._sm() as session:
             ids = (await session.execute(select(Operation.id).where(
-                Operation.status.in_(("PENDING", "UNKNOWN")),
+                Operation.status.in_(("PENDING", "UNKNOWN")), *self._tenant_scope(),
                 or_(Operation.next_check_at.is_(None), Operation.next_check_at <= now))
                 .order_by(Operation.created_at))).scalars().all()
         return [await self.process(op_id) for op_id in ids]
+
+    def _tenant_scope(self) -> list:
+        if self.data_source is None:
+            return []
+        return [Operation.tenant_id.in_(select(Tenant.id).where(Tenant.data_source == self.data_source))]
 
     # ---- outcomes ---------------------------------------------------------------------
     async def _handle_write(self, op: Operation, result: WriteResult) -> Operation:

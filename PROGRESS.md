@@ -3,7 +3,7 @@
 - [x] P0 • Establish the baseline (gate passed; GitHub CI run 1 green; unlock time still to be confirmed by the owner)
 - [x] P1 • Build the TMS client (gate passed live; same-AWB-in-two-tenants live part BLOCKED by sandbox, covered by fake test)
 - [x] P2 • Survive a lost response (gate passed: real process restart on fake TMS; live sandbox reconcile via client-side simulated loss)
-- [ ] P3 • Expose the customer flow
+- [x] P3 • Expose the customer flow (gate passed in tests and live against a private sandbox tenant)
 - [ ] P4 • Resolve multilingual cases
 - [ ] P5 • Handle silence and safety
 - [ ] P6 • Give the desk control
@@ -17,6 +17,52 @@ P0 | `bfee2b6`, `11131fb` (pushed to `Vedantrane4/RecoverAI`) | `py tools/audit.
 P1 | see git log (P1 commit) | `pytest -q` (SQLite, local); `docker compose exec api pytest -q` (PostgreSQL via `TEST_DATABASE_URL`); `alembic upgrade head` (0002); `python -m app.cli.tms_setup create-tenant` ×2 / `inspect` / `create-ndr` / `lookup-awb`; `python -m app.cli.tenants add` ×2; `TMS_PROVIDER=http python -m app.worker --once` ×3; psql count queries; scorer, frontend, live-mode check, hygiene | Backend 85 passed / 0 failed on SQLite and 85 / 0 on PostgreSQL 16. Scorer 5 / 0. Frontend 3 / 0, build OK. Live-mode config exit 1. | Two private sandbox tenants (A, B). Poll 1: A and B each 40 pages, 2,000 events, 2,000 conversations, 138 s total, no 429. Synthetic NDR created in B; B re-poll: 41 pages, 2,001 records, new events 1, new conversations 1, two HTTP 500s retried. A re-poll: 40 pages, new events 0, new conversations 0, five HTTP 500s retried. Final DB: A 2,000/2,000, B 2,001/2,001 events/conversations, 0 events without exactly one conversation, 0 cross-tenant rows, 0 alerts. Live isolation: B's key sees 0 records for A's AWB (A's key sees 1). No `Bearer`/key in logs. | Sandbox ignores a requested AWB, so "same AWB in two tenants" can only be shown with the fake TMS (test passes). Webhook registration not exercised live: needs a public HTTPS URL (P7 deployment). | P2 • operation ledger and lost-response recovery. |
 
 P2 | see git log (P2 commit) | `pytest -q` (SQLite, local); `docker compose exec api pytest -q` (PostgreSQL); `alembic upgrade head` (0003); `pytest tests/test_restart.py`; `tms_setup probe-write` (sandbox B); `app.cli.ops reattempt` ×2 with `TMS_PROVIDER=http` (sandbox B); scorer; frontend; live-mode check; hygiene | Backend 110 passed / 0 failed on SQLite and 110 / 0 on PostgreSQL 16. Scorer 5 / 0. Frontend 3 / 0, build OK. Live-mode config exit 1; `fake_http` refused in live mode. | Probe on sandbox B: write 200 + `REATTEMPT_SCHEDULED` timeline entry; same key + same body → no new entry; same key + different body → original returned, change not applied; +4 days and Sunday → 422 `BAD_DATE`; bad slot → 422 `BAD_SLOT`. Ledger run 1 (correction): v1 morning superseded, v2 afternoon confirmed, 1 new remote `REATTEMPT_SCHEDULED`, 1 verified reply. Ledger run 2 (response discarded client-side after a real commit): `operation.unknown` → reconciled from the real timeline (1 new matching event, no resend) → SUCCEEDED, 1 verified reply. | Live fault injection into the hosted TMS is avoided by design; the restart gate runs on the fake TMS HTTP server. | P3 • evaluator routes and customer chat on the same service. |
+
+P3 | see git log (P3 commit) | `pytest -q` (SQLite); `docker compose exec api pytest -q` (PostgreSQL); `alembic upgrade head` (0004); `npm test`; `npm run build`; `tms_setup create-tenant` (fresh private tenant); `tools/eval_smoke.py` ×3 (evaluator path, browser path ×2) against `TMS_PROVIDER=http ENABLE_EVAL_ENDPOINTS=true`; live API-restart run; scorer; live-mode check; hygiene | Backend 173 passed / 0 failed on SQLite and 173 / 0 on PostgreSQL 16. Frontend 8 / 0, build OK. Scorer 5 / 0. Live-mode config exit 1. Dev stack with flag off: eval route → 404. | Fresh sandbox tenant, from outside the app through nginx: **evaluator path** Hinglish "Parso subah bhej do." → "24 December, Thursday, morning slot confirm kar doon?" → "Nahi, afternoon mein." → afternoon read-back → "Haan, sahi hai." → "24 December ka afternoon slot book ho gaya hai."; TMS read directly afterwards: `REATTEMPT_SCHEDULED`, next_attempt 2026-12-24 afternoon, 1 new event. **Browser path** (customer link, `/c/<token>` serves the SPA, view has no key or full AWB): English booking verified on the TMS, 1 new event. **Restart**: Hindi read-back, `docker compose restart api`, "हाँ" → booked, 1 new event. | Hindi/Tamil wording needs native review. Live STOP does not yet call TMS `/opt-out` (P5). | P4 • address, prepaid, refusal and the other outcomes in all four languages. |
+
+### P3 details
+
+**Changed paths:** `backend/app/{chat,nlu,routes,crypto,templates,services,operations,config,main,models,worker}.py`,
+`backend/app/cli/{chat,tenants}.py`, `backend/migrations/versions/0004_sessions.py`, `backend/requirements*.{in,txt}`
+(cryptography), `backend/tests/{test_nlu,test_eval_contract,test_restart,test_infrastructure}.py`,
+`frontend/src/{Chat.tsx,Chat.test.tsx,chatApi.ts,main.tsx}`, `tools/eval_smoke.py`, `README.md`.
+
+**Gate (playbook P3):**
+
+| Requirement | Evidence | Result |
+|---|---|---|
+| Evaluator and browser sessions use the identical business service | `test_web_and_evaluator_channels_produce_identical_behaviour`: the same Hinglish script through `/api/eval/...` and `/api/chat/<token>/...` gives identical replies and identical TMS writes; both routes call `ChatService.handle_turn`. Live: both paths booked on the real sandbox | PASS |
+| No premature success | The success reply comes only from the ledger after verification. Read-backs never book; corrected v1 is never written; `test_hinglish_reschedule_exact_contract_and_remote_state` checks the remote state right after the final turn | PASS |
+| No leaked credential | Key encrypted at rest (`test_key_is_encrypted_at_rest_and_never_logged`), absent from responses, logs and the web view (`test_web_view_is_customer_safe`, live check `contains key=False`) | PASS |
+| No background-only 202 | Every evaluator response is 200 with completed replies; the confirm turn dispatches and verifies before returning | PASS |
+| Flag off → both endpoints unavailable | `test_flag_off_both_routes_unavailable` (0 TMS calls); dev stack 404 | PASS |
+| Exact method, path and JSON keys | Key-set assertions in tests and in `eval_smoke.py` against the live app | PASS |
+| Unknown AWB / invalid key / expired ID | 404 creates nothing; 401 with no fallback even when local data holds that AWB (challenge 28); random or 24 h-expired ID → 404 | PASS |
+| Concurrent sends | Two simultaneous "yes" → 1 operation, 1 TMS write, 1 success message | PASS |
+| Restart | `test_conversation_survives_application_restart` (new app instance, same DB); live `docker compose restart api` mid-conversation | PASS |
+| Two keys, same AWB | Separate tenants, conversations, transcripts, operations and rate budgets (challenge 11) | PASS |
+
+**Also covered:** reason-specific openings (schedule, address, refused, COD) in 4 languages. A neutral
+opening with language buttons when the preference is missing (challenge 24). Language follows the customer
+and keeps the collected fields (17). A short "ok" keeps Tamil. A bare yes with no proposal makes 0 writes (32).
+Sunday is refused with eligible alternatives and no silent move (04). +4 days is refused (14). Changing your
+mind after a booking needs fresh consent and a new operation key. STOP gives one receipt and then silence.
+Ambiguous open NDRs → 409. Duplicate web message IDs are processed once. Tokens are bound to their channel.
+Evaluator tenants are never bulk-polled (that would spend the evaluator's rate budget).
+
+**Bug found in live testing and fixed:** a customer with a Tamil preference who replied "tomorrow evening" in
+English kept getting Tamil, because a 2-word reply counted as "not meaningful". "Meaningful" now means it carries
+content (a date, a slot, native script or a sentence). Regression test added; the live re-run replied in English.
+
+**Decisions and assumptions:**
+- Session and stored-key lifetime is 24 h for both channels (configurable).
+- Address, refusal and payment replies currently hand off to the desk after the opening; P4 implements those actions.
+- STOP marks the conversation opted out and suppresses every later reply. The TMS `/opt-out` call and reminder
+  cancellation are P5.
+- Hindi and Tamil templates are first drafts and need native-speaker review.
+
+**Remaining risks:** the local interpreter is rule-based and covers re-attempt phrasing only. Unusual paraphrases
+fall back to one clarifying question and then the desk. The P7 replay will measure how often that happens.
 
 ### P2 details
 

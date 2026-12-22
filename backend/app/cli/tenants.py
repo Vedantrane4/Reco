@@ -47,8 +47,8 @@ async def main(argv: list[str]) -> int:
             fp = key_fingerprint(svc.keys.resolve(args.key_ref))
             async with svc.sessionmaker() as session, session.begin():
                 session.add(Tenant(name=args.name, key_ref=args.key_ref, key_fingerprint=fp,
-                                   created_at=svc.clock.now()))
-            print(f"tenant {args.name} added (key fingerprint {fp[:8]}…)")
+                                   data_source=svc.data_source, created_at=svc.clock.now()))
+            print(f"tenant {args.name} added (key fingerprint {fp[:8]}…, data source {svc.data_source})")
         elif args.cmd == "list":
             async with svc.sessionmaker() as session:
                 for t in (await session.execute(select(Tenant).order_by(Tenant.name))).scalars():

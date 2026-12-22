@@ -4,11 +4,12 @@ Multilingual NDR (failed-delivery) recovery agent and operations desk for the De
 Specification: [docs/playbook.md](docs/playbook.md). Discovery note: [docs/discovery.md](docs/discovery.md).
 Phase status and evidence: [PROGRESS.md](PROGRESS.md).
 
-Current state: **P0 baseline + P1 TMS client and ingestion + P2 operation ledger (re-attempt).** Typed async TMS client with a shared
+Current state: **P0–P3: baseline, TMS client and ingestion, operation ledger, evaluator routes and customer chat.** Typed async TMS client with a shared
 per-key rate budget, retries and terminal-error handling; deduplicated NDR ingestion (poll + webhook
 hints) that opens one conversation per event; controllable fake TMS with fault injection; worker.
 Confirmed re-attempts are written through a durable operation ledger with lost-response recovery.
-No customer chat or evaluator routes yet (P3).
+P3 adds the exact evaluator routes and the customer web chat on one shared service (re-attempts in
+four languages). Address, payment, refusal, reminders and the ops console follow in P4–P6.
 
 ## TMS ingestion (P1)
 
@@ -37,6 +38,44 @@ docker compose exec api python -m app.cli.tenants stats
 
 The compose `worker` service polls every `POLL_INTERVAL_SECONDS` (default 300). It uses the fake
 TMS unless `TMS_PROVIDER=http` is set in `.env`.
+
+## Customer flow and evaluator routes (P3)
+
+One business service (`backend/app/chat.py`) handles every turn for both channels:
+store inbound → suppression/ownership → STOP → local interpretation (`app/nlu.py`, no external
+model) → deterministic state machine → P2 ledger → reviewed templates (`app/templates.py`, English,
+Hinglish, Hindi, Tamil). A turn returns only that turn's replies and only after any confirmed write
+has been verified (or honestly reported as pending or under review). There is never a 202 or job ID.
+
+Evaluator routes (only when `ENABLE_EVAL_ENDPOINTS=true`), exact shapes:
+
+```
+POST /api/eval/conversations                  {"awb":"<awb>","tms_api_key":"<key>"}
+  -> 200 {"conversation_id":"<opaque>","messages":[{"text":"..."}]}
+POST /api/eval/conversations/{id}/messages    {"text":"<customer turn>"}
+  -> 200 {"messages":[{"text":"..."}]}
+Errors: 401 invalid_tms_key · 404 no_open_ndr / conversation_not_found · 409 ambiguous_ndr · 503 tms_unavailable
+```
+
+The open NDR is looked up with the caller's own key (no local or default tenant fallback). The key is
+stored encrypted (Fernet, derived from `SESSION_SECRET`) against an evaluator tenant and expires with
+the session (`EVAL_SESSION_HOURS`, default 24). Evaluator tenants are never bulk-polled.
+
+Customer web chat: `http://127.0.0.1:8080/c/<token>` (mobile, WhatsApp-style: brand, masked AWB,
+history, language, day and time buttons, text box). Links expire (`WEB_SESSION_HOURS`, default 24) and
+the browser only ever sees the opaque token.
+
+```
+docker compose exec api python -m app.cli.chat link --conversation <id-prefix>
+docker compose exec api python -m app.cli.chat link --eval-session <evaluator conversation_id>
+# Live smoke from outside the app (private sandbox key in .env), evaluator and browser paths:
+TMS_PROVIDER=http ENABLE_EVAL_ENDPOINTS=true docker compose up -d api
+python tools/eval_smoke.py --api http://127.0.0.1:8080
+python tools/eval_smoke.py --api http://127.0.0.1:8080 --reason FUTURE_DELIVERY_REQUESTED --web --turn "tomorrow evening" --turn yes
+```
+
+Each tenant records its `data_source` (fake, fake_http, http). A process only touches tenants and
+operations from its own `TMS_PROVIDER`, so synthetic and live data never mix.
 
 ## Operation ledger (P2)
 
@@ -143,6 +182,8 @@ Validated by `backend/app/config.py`. Check any environment without starting the
 | `POLL_INTERVAL_SECONDS` | `300` | Worker poll interval |
 | `TMS_FAKE_URL` | unset | Local fake TMS server for `TMS_PROVIDER=fake_http` (fake mode only; 127.0.0.1, localhost or `fake-tms`) |
 | `OPERATION_LEASE_SECONDS` | `30` | Worker lease on an operation before restart recovery may take it over |
+| `EVAL_SESSION_HOURS` | `24` | Evaluator conversation ID and stored-key lifetime |
+| `WEB_SESSION_HOURS` | `24` | Customer chat link lifetime |
 | `POSTGRES_USER` / `POSTGRES_PASSWORD` / `POSTGRES_DB` | `recoverai` | Compose database service |
 
 TMS keys are per tenant and never belong in configuration files. `.env` is git-ignored; only
