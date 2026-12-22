@@ -66,6 +66,15 @@ class _Turn:
     replies: list[tuple[str, str]]  # (kind, text) said by the chat layer in order
 
 
+def redact_payment_secrets(text: str) -> str:
+    """Never keep OTPs, CVVs or card numbers, even in the protected transcript (challenge 19)."""
+    out = re.sub(r"(?<!\d)(?:\d[ -]?){12,19}(?!\d)", "[redacted number]", text)
+    if re.search(r"otp|cvv|\bpin\b|password|ओटीपी|ஓடிபி", out, re.I):
+        out = re.sub(r"(?<!\d)\d{3,8}(?!\d)", "[redacted]", out) if not re.search(
+            r"pin ?code|pincode", out, re.I) else out
+    return out
+
+
 def mask_awb(awb: str) -> str:
     return "…" + awb[-4:] if len(awb) > 4 else "…"
 
@@ -74,7 +83,8 @@ class ChatService:
     def __init__(self, sessionmaker: async_sessionmaker, clock: Clock, operations: OperationService,
                  ingestion: IngestionService, client_for_key: Callable[[str], TMSClient], keybox: KeyBox,
                  *, data_source: str, eval_session_ttl: timedelta, web_session_ttl: timedelta,
-                 credential_ttl: timedelta) -> None:
+                 credential_ttl: timedelta, client_for_tenant: Callable[[Tenant], TMSClient] | None = None,
+                 model: Any = None) -> None:
         self._sm = sessionmaker
         self._clock = clock
         self._ops = operations
@@ -85,6 +95,8 @@ class ChatService:
         self.eval_ttl = eval_session_ttl
         self.web_ttl = web_session_ttl
         self.credential_ttl = credential_ttl
+        self._client_for_tenant = client_for_tenant
+        self.model = model
 
     # ---- sessions ---------------------------------------------------------------------
     async def start_eval(self, awb: str, api_key: str) -> tuple[str, list[str]]:
@@ -228,59 +240,9 @@ class ChatService:
             return await self._new_outbound(conversation_id, before, turn)
 
     async def _decide(self, conversation_id: str, text_in: str, turn: _Turn) -> None:
-        async with self._sm() as session:
-            conv = await session.get(Conversation, conversation_id)
-            event = await session.get(NdrEvent, conv.ndr_event_id)
-        if conv.opted_out or conv.state == "OPTED_OUT":
-            return  # suppressed: no automated reply of any kind
-        if conv.owner != "bot" or conv.state in {"HUMAN", "CLOSED"}:
-            await self._timeline(conv, "customer", "customer.message_for_human", {})
-            return
-        now = self._clock.now()
-        it = interpret(text_in, now)
-        lang = await self._update_language(conv, it)
+        from app.chat_flows import decide
 
-        if it.intent == "stop":
-            async with self._sm() as session, session.begin():
-                await session.execute(update(Conversation).where(Conversation.id == conv.id)
-                                      .values(opted_out=True, state="OPTED_OUT"))
-            await self._timeline(conv, "customer", "customer.stop", {})
-            turn.replies.append(("stop.receipt", render("stop.receipt", lang)[1]))
-            return
-        if it.intent == "language":
-            group = OPENING_GROUP.get(event.reason_code, "schedule")
-            kind = "ask.day_slot" if group == "schedule" else f"opening.{group}"
-            turn.replies.append((kind, render(kind, lang, brand=event.brand or "your store",
-                                              awb=mask_awb(event.awb))[1]))
-            return
-
-        latest = await self._latest_proposal(conv.id)
-        if conv.state == "APPLYING":
-            await self._finish_applying(conv, lang, turn)
-            return
-        if it.intent == "reattempt":
-            if event.reason_code not in SCHEDULE_REASONS and conv.state not in {"VERIFIED", "REVIEW"}:
-                await self._unclear(conv, event, lang, turn)  # address/refusal flows arrive in P4
-                return
-            await self._collect_reattempt(conv, latest, it, lang, now, turn)
-            return
-        if it.intent == "confirm":
-            if latest is not None and latest.status == "PENDING":
-                await self._confirm(conv, latest, lang, turn)
-                return
-            if conv.state in {"VERIFIED", "REVIEW"}:
-                await self._status(conv, latest, lang, turn)
-                return
-            turn.replies.append(("clarify.no_proposal", render("clarify.no_proposal", lang)[1]))
-            return
-        if it.intent == "deny" and latest is not None and latest.status == "PENDING":
-            await self._withdraw(conv)
-            turn.replies.append(("deny.ask_again", render("deny.ask_again", lang)[1]))
-            return
-        if conv.state in {"VERIFIED", "REVIEW"}:
-            await self._status(conv, latest, lang, turn)
-            return
-        await self._unclear(conv, event, lang, turn)
+        await decide(self, conversation_id, text_in, turn)
 
     async def _update_language(self, conv: Conversation, it: Any) -> str:
         current = conv.language
@@ -299,62 +261,6 @@ class ChatService:
             conv.language = new
         return new or "en"
 
-    async def _collect_reattempt(self, conv: Conversation, latest: Proposal | None, it: Any, lang: str, now,
-                                 turn: _Turn) -> None:
-        base: dict[str, Any] = dict(conv.draft or {})
-        if latest is not None and latest.status in ("PENDING", "CONFIRMED"):
-            base = {**latest.payload, **{k: v for k, v in base.items() if k in ("date", "slot") and v}}
-        merged = {"date": it.date or base.get("date"), "slot": it.slot or base.get("slot")}
-        options = eligible_dates(now)
-        if merged["date"] is None:
-            await self._save_draft(conv, merged)
-            turn.replies.append(("ask.day", render("ask.day", lang, options=format_options(options, lang))[1]))
-            return
-        problems = validate_reattempt({"date": merged["date"], "slot": merged["slot"] or "morning"}, now)
-        if problems:
-            # Never move the date silently: say why and offer eligible alternatives.
-            await self._save_draft(conv, {"date": None, "slot": merged["slot"]})
-            await self._timeline(conv, "bot", "date.rejected", {"reason": problems[0]})
-            requested = format_date(date.fromisoformat(merged["date"]), lang)
-            turn.replies.append(("date.invalid", render("date.invalid", lang, requested=requested,
-                                                        options=format_options(options, lang))[1]))
-            return
-        if merged["slot"] is None:
-            await self._save_draft(conv, merged)
-            turn.replies.append(("ask.slot", render("ask.slot", lang, booking_date=date.fromisoformat(merged["date"]))[1]))
-            return
-        if (latest is not None and latest.status == "PENDING" and latest.payload == merged):
-            turn.replies.append(("readback", render("readback", lang, booking_date=date.fromisoformat(merged["date"]),
-                                                    slot=merged["slot"])[1]))
-            return
-        try:
-            await self._ops.propose_reattempt(conv.id, date.fromisoformat(merged["date"]), merged["slot"])
-        except GuardError as exc:
-            await self._timeline(conv, "bot", "proposal.refused", {"reason": exc.code})
-            turn.replies.append(("handoff", render("handoff", lang)[1]))
-            return
-        await self._save_draft(conv, None)
-        turn.replies.append(("readback", render("readback", lang, booking_date=date.fromisoformat(merged["date"]),
-                                                slot=merged["slot"])[1]))
-
-    async def _confirm(self, conv: Conversation, proposal: Proposal, lang: str, turn: _Turn) -> None:
-        try:
-            op = await self._ops.confirm(conv.id, proposal.version)
-        except GuardError as exc:
-            if exc.code in ("date_in_past", "beyond_horizon", "sunday"):
-                # Consent went stale (e.g. IST midnight passed): ask again, never shift silently.
-                await self._withdraw(conv)
-                options = eligible_dates(self._clock.now())
-                requested = format_date(date.fromisoformat(proposal.payload["date"]), lang)
-                turn.replies.append(("date.invalid", render("date.invalid", lang, requested=requested,
-                                                            options=format_options(options, lang))[1]))
-                return
-            turn.replies.append(("handoff", render("handoff", lang)[1]))
-            return
-        op = await self._ops.process(op.id)
-        if op.status == "PENDING" or op.status == "UNKNOWN" or op.status == "DISPATCHING":
-            turn.replies.append(("status.pending", render("status.pending", lang)[1]))
-
     async def _finish_applying(self, conv: Conversation, lang: str, turn: _Turn) -> None:
         async with self._sm() as session:
             op = (await session.execute(select(Operation).where(Operation.conversation_id == conv.id)
@@ -363,26 +269,6 @@ class ChatService:
             op = await self._ops.process(op.id)
         if op is None or op.status in ("PENDING", "UNKNOWN", "DISPATCHING"):
             turn.replies.append(("status.pending", render("status.pending", lang)[1]))
-
-    async def _status(self, conv: Conversation, latest: Proposal | None, lang: str, turn: _Turn) -> None:
-        if conv.state == "VERIFIED" and latest is not None and latest.status == "CONFIRMED":
-            turn.replies.append(("status.booked", render(
-                "status.booked", lang, booking_date=date.fromisoformat(latest.payload["date"]),
-                slot=latest.payload["slot"])[1]))
-        else:
-            turn.replies.append(("status.review", render("status.review", lang)[1]))
-
-    async def _unclear(self, conv: Conversation, event: NdrEvent, lang: str, turn: _Turn) -> None:
-        draft = dict(conv.draft or {})
-        draft["unclear"] = int(draft.get("unclear", 0)) + 1
-        await self._save_draft(conv, draft)
-        if draft["unclear"] >= MAX_UNCLEAR or event.reason_code not in SCHEDULE_REASONS:
-            async with self._sm() as session, session.begin():
-                await session.execute(update(Conversation).where(Conversation.id == conv.id).values(state="HANDOFF"))
-            await self._timeline(conv, "bot", "handoff.requested", {"reason": "unclear_or_unsupported"})
-            turn.replies.append(("handoff", render("handoff", lang)[1]))
-            return
-        turn.replies.append(("clarify.other", render("clarify.other", lang)[1]))
 
     # ---- helpers ----------------------------------------------------------------------
     async def _latest_proposal(self, conversation_id: str) -> Proposal | None:
@@ -419,7 +305,7 @@ class ChatService:
             conv = await session.get(Conversation, conversation_id)
             session.add(Message(tenant_id=conv.tenant_id, conversation_id=conversation_id, direction="in",
                                 sender="customer", send_id=send_id, kind=f"customer.{channel}", language=None,
-                                protected_text=text_in[:2000], created_at=self._clock.now()))
+                                protected_text=redact_payment_secrets(text_in[:2000]), created_at=self._clock.now()))
         return True
 
     async def _persist_replies(self, conversation_id: str, turn: _Turn) -> None:

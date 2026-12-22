@@ -4,12 +4,13 @@ Multilingual NDR (failed-delivery) recovery agent and operations desk for the De
 Specification: [docs/playbook.md](docs/playbook.md). Discovery note: [docs/discovery.md](docs/discovery.md).
 Phase status and evidence: [PROGRESS.md](PROGRESS.md).
 
-Current state: **P0–P3: baseline, TMS client and ingestion, operation ledger, evaluator routes and customer chat.** Typed async TMS client with a shared
+Current state: **P0–P4: baseline, TMS client and ingestion, operation ledger, evaluator routes and customer chat, all outcomes in English, Hinglish, Hindi and Tamil.** Typed async TMS client with a shared
 per-key rate budget, retries and terminal-error handling; deduplicated NDR ingestion (poll + webhook
 hints) that opens one conversation per event; controllable fake TMS with fault injection; worker.
 Confirmed re-attempts are written through a durable operation ledger with lost-response recovery.
 P3 adds the exact evaluator routes and the customer web chat on one shared service (re-attempts in
-four languages). Address, payment, refusal, reminders and the ops console follow in P4–P6.
+four languages). P4 adds address, prepaid, refusal and the no-write outcomes. Reminders, STOP
+opt-out and the ops console follow in P5–P6.
 
 ## TMS ingestion (P1)
 
@@ -76,6 +77,21 @@ python tools/eval_smoke.py --api http://127.0.0.1:8080 --reason FUTURE_DELIVERY_
 
 Each tenant records its `data_source` (fake, fake_http, http). A process only touches tenants and
 operations from its own `TMS_PROVIDER`, so synthetic and live data never mix.
+
+## Multilingual outcomes (P4)
+
+| Outcome | How it works | Write |
+|---|---|---|
+| Re-attempt | Day words in 4 languages (kal, parso, परसों, நாளை, weekdays, dates) resolved in IST; today..+3, no Sunday; eligible alternatives offered, never a silent move | `/reattempt` after read-back + yes |
+| Address | Local parser (`app/address.py`): house/flat + street, landmark, city (kept unless a known city is named), PIN of exactly 6 ASCII digits (native digits normalised). A 5-digit PIN asks only for the PIN and keeps the rest. Serviceability checked with `/v1/pincodes`; unknown or unserviceable blocks the write. Landmark-only merges into the current address after re-checking its PIN | `/address` after private read-back + yes |
+| COD not ready | Offers online payment if the brand allows it (`brand_policies`), otherwise a later attempt. Never asks for card or OTP, never claims payment received, never shows a URL (the TMS sends the link) | `/payment-mode {"mode":"prepaid"}` |
+| Refusal | Doubt ("not my order", "my brother ordered it") only gets a question. An explicit return request is read back and confirmed | `/rto` once |
+| Other | Refund / discount / free-delivery requests declined; off-topic redirected; insults closed politely with the brand support contact; OTPs and card numbers redacted from the transcript | none |
+
+`app/intent.py` is the model boundary: local rules decide first; a model is only asked when rules say
+"other", only with sanitised text (skipped when it contains digits, address words, the customer's name
+or AWB), and only through an enumerated schema. Its output is still subject to read-back and consent.
+The default model is the local fake; no paid provider is called.
 
 ## Operation ledger (P2)
 

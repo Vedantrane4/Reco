@@ -72,10 +72,24 @@ Shipment timeline gains one entry: `{"at": ISO-8601 ms Z, "event": "REATTEMPT_SC
 Consequence: a corrected proposal must use a new operation key; resending the same key is safe
 after an ambiguous outcome. The fake TMS follows this behaviour.
 
+## Address, payment-mode and RTO writes (confirmed in P4 with `tms_setup probe-actions`, private tenant B)
+
+Each returns 200 with the same shipment summary as re-attempt. A same-key replay returns the same
+body with no new timeline entry.
+
+| Write | Body sent | Effect on shipment | Timeline event (detail) |
+|---|---|---|---|
+| `/address` | `{"line1","landmark","city","pincode"}` | `address` equals the four fields sent | `ADDRESS_UPDATED` (25 chars, consistent with "line1, pincode"; treated as personal data) |
+| `/payment-mode` | `{"mode":"prepaid"}` | `payment_mode: "PREPAID_PENDING"`, `payment_link` set by the TMS | `PAYMENT_LINK_SENT` (detail = the TMS payment URL) |
+| `/rto` | `{"reason":"Customer confirmed refusal"}` | `status: "RTO_CONFIRMED"` | `RTO_CONFIRMED` (detail = reason) |
+
+Rejections: unserviceable PIN → 422 `NOT_SERVICEABLE`; missing address keys → 422 `BAD_ADDRESS`;
+`{"mode":"cod"}` → 422 `BAD_MODE`. A second `/rto` with a new key on an RTO'd shipment returns 200.
+The agent never shows or invents the payment URL; the TMS sends it.
+
 ## Not yet confirmed
 
-Write responses and timeline events for `/address`, `/payment-mode`, `/rto`, `/opt-out` (their
-phases), accepted `rto.reason` values, and the `POST /v1/webhooks` response / `ndr.created` payload.
+`/opt-out` response and timeline event (P5), and the `POST /v1/webhooks` response / `ndr.created` payload.
 
 ## Observed reliability
 

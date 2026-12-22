@@ -140,9 +140,9 @@ def test_alembic_upgrade_and_downgrade(tmp_path: Path) -> None:
     engine = create_engine(f"sqlite:///{db.as_posix()}")
     tables = set(inspect(engine).get_table_names())
     assert {"alembic_version", "tenants", "ndr_events", "conversations", "rate_reservations", "ops_alerts",
-            "proposals", "operations", "timeline_events", "messages", "chat_sessions"} <= tables
+            "proposals", "operations", "timeline_events", "messages", "chat_sessions", "brand_policies"} <= tables
     with engine.connect() as conn:
-        assert conn.exec_driver_sql("select version_num from alembic_version").scalar() == "0004_sessions"
+        assert conn.exec_driver_sql("select version_num from alembic_version").scalar() == "0005_brand_policies"
     # The migration matches the ORM models exactly.
     from alembic.autogenerate import compare_metadata
     from alembic.migration import MigrationContext

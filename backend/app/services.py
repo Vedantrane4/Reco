@@ -64,7 +64,8 @@ class Services:
             data_source=self.data_source,
             eval_session_ttl=timedelta(hours=self.settings.eval_session_hours),
             web_session_ttl=timedelta(hours=self.settings.web_session_hours),
-            credential_ttl=timedelta(hours=self.settings.eval_session_hours))
+            credential_ttl=timedelta(hours=self.settings.eval_session_hours),
+            client_for_tenant=self.tms_client, model=self.model)
 
     @property
     def data_source(self) -> str:

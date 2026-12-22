@@ -129,6 +129,8 @@ async def main(argv: list[str]) -> int:
     pw = sub.add_parser("probe-write", help="one reattempt write + idempotency replay probes on a sandbox AWB")
     pw.add_argument("--env-var", required=True)
     pw.add_argument("--awb", required=True)
+    pa = sub.add_parser("probe-actions", help="one address / payment-mode / rto write on sandbox AWBs")
+    pa.add_argument("--env-var", required=True)
     lk = sub.add_parser("lookup-awb", help="count NDRs visible to this key for an AWB")
     lk.add_argument("--env-var", required=True)
     lk.add_argument("--awb", required=True)
@@ -159,6 +161,9 @@ async def main(argv: list[str]) -> int:
             if args.awb and isinstance(body, dict):
                 print(f"   requested AWB honoured: {body.get('awb') == args.awb}")
             return 0 if r.is_success else 1
+
+        if args.cmd == "probe-actions":
+            return await _probe_actions(client, base, headers)
 
         if args.cmd == "probe-write":
             return await _probe_write(client, base, headers, args.awb)
@@ -227,6 +232,50 @@ async def _probe_write(client: httpx.AsyncClient, base: str, headers: dict, awb:
         client, base, "POST", shipment + "/reattempt", headers={**headers, "Idempotency-Key": str(uuid.uuid4())},
         json={**body1, "slot": "night"}))
     _print("GET shipment (final)", await _request(client, base, "GET", shipment, headers=headers))
+    return 0
+
+
+async def _probe_actions(client: httpx.AsyncClient, base: str, headers: dict) -> int:
+    """One synthetic write of each P4 action on three different sandbox AWBs, plus replay probes."""
+    import uuid
+
+    r = await _request(client, base, "GET", "/v1/ndr", headers=headers, params={"status": "open", "page": 4, "per_page": 10})
+    awbs = [x["awb"] for x in _first_list(r.json())][:3]
+    probes = [
+        ("address", {"line1": "Flat 8, Lake Road", "landmark": "Near the library", "city": "Pune", "pincode": "411021"}),
+        ("payment-mode", {"mode": "prepaid"}),
+        ("rto", {"reason": "Customer confirmed refusal"}),
+    ]
+    for awb, (action, body) in zip(awbs, probes):
+        path = "/v1/shipments/" + path_segment(awb)
+        before = (await _request(client, base, "GET", path, headers=headers)).json()
+        key = str(uuid.uuid4())
+        _print(f"POST {action}", await _request(client, base, "POST", f"{path}/{action}",
+                                               headers={**headers, "Idempotency-Key": key}, json=body))
+        _print(f"POST {action} replay (same key)", await _request(client, base, "POST", f"{path}/{action}",
+                                                                   headers={**headers, "Idempotency-Key": key}, json=body))
+        after = (await _request(client, base, "GET", path, headers=headers)).json()
+        new = after.get("timeline", [])[len(before.get("timeline", [])):]
+        print(f"   new timeline events: {[e.get('event') for e in new]}  detail lengths: {[len(e.get('detail') or '') for e in new]}")
+        if action != "address":
+            print(f"   details (no personal data in these actions): {[e.get('detail') for e in new]}")
+        print(f"   state after: status={after.get('status')} payment_mode={after.get('payment_mode')} "
+              f"payment_link={'set' if after.get('payment_link') else after.get('payment_link')} "
+              f"address_fields={sorted((after.get('address') or {}).keys())} "
+              f"address_matches_sent={(after.get('address') == body) if action == 'address' else 'n/a'}")
+    rej = await _request(client, base, "POST", "/v1/shipments/" + path_segment(awbs[0]) + "/address",
+                         headers={**headers, "Idempotency-Key": str(uuid.uuid4())},
+                         json={"line1": "X", "landmark": "Y", "city": "Z", "pincode": "110001"})
+    _print("POST address with an unserviceable PIN", rej)
+    rej = await _request(client, base, "POST", "/v1/shipments/" + path_segment(awbs[0]) + "/address",
+                         headers={**headers, "Idempotency-Key": str(uuid.uuid4())}, json={"line1": "X", "pincode": "411021"})
+    _print("POST address with missing keys", rej)
+    rej = await _request(client, base, "POST", "/v1/shipments/" + path_segment(awbs[1]) + "/payment-mode",
+                         headers={**headers, "Idempotency-Key": str(uuid.uuid4())}, json={"mode": "cod"})
+    _print("POST payment-mode cod", rej)
+    rej = await _request(client, base, "POST", "/v1/shipments/" + path_segment(awbs[2]) + "/rto",
+                         headers={**headers, "Idempotency-Key": str(uuid.uuid4())}, json={"reason": "Changed mind"})
+    _print("POST rto other reason (already RTO)", rej)
     return 0
 
 

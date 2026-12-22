@@ -51,6 +51,9 @@ def _call(method: str, url: str, body: dict | None = None, headers: dict | None 
 
 
 def main() -> int:
+    for stream in (sys.stdout, sys.stderr):  # Windows consoles default to a code page without Hindi/Tamil
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8", errors="replace")
     p = argparse.ArgumentParser()
     p.add_argument("--api", default="http://127.0.0.1:8080")
     p.add_argument("--key-env", default="TMS_KEY_EVAL")
@@ -89,6 +92,7 @@ def main() -> int:
             html = r.read().decode()
         print(f"customer link issued (token length {len(token)}); GET /c/<token> -> {r.status}, "
               f"SPA served: {'id=\"root\"' in html}")
+        print(f"OPEN IN BROWSER: {args.api}/c/{token}")
         status, view = _call("GET", f"{args.api}/api/chat/{token}")
         raw = json.dumps(view, ensure_ascii=False)
         print(f"GET /api/chat/<token> -> {status}: brand={view.get('brand')} awb={view.get('awb')} "
@@ -106,8 +110,11 @@ def main() -> int:
     new = after.get("timeline", [])[len(before.get("timeline", [])):]
     print(f"after (read directly from the TMS): status={after.get('status')} next_attempt={after.get('next_attempt')} "
           f"new timeline events={[e.get('event') for e in new]}")
+    addr = after.get("address") or {}
+    print(f"remote address fields={sorted(addr)} payment_mode={after.get('payment_mode')} "
+          f"payment_link={'present' if after.get('payment_link') else 'none'}")
     print(f"conversation_id length {len(cid)} (opaque; not printed)")
-    return 0 if after.get("next_attempt") and len([e for e in new if e.get("event") == "REATTEMPT_SCHEDULED"]) == 1 else 2
+    return 0 if len(new) == 1 else 2  # exactly one remote effect for the conversation
 
 
 if __name__ == "__main__":

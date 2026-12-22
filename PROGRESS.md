@@ -4,7 +4,7 @@
 - [x] P1 • Build the TMS client (gate passed live; same-AWB-in-two-tenants live part BLOCKED by sandbox, covered by fake test)
 - [x] P2 • Survive a lost response (gate passed: real process restart on fake TMS; live sandbox reconcile via client-side simulated loss)
 - [x] P3 • Expose the customer flow (gate passed in tests and live against a private sandbox tenant)
-- [ ] P4 • Resolve multilingual cases
+- [x] P4 • Resolve multilingual cases (gate passed in tests and live: address, prepaid, RTO, re-attempt)
 - [ ] P5 • Handle silence and safety
 - [ ] P6 • Give the desk control
 - [ ] P7 • Evaluate and ship
@@ -19,6 +19,46 @@ P1 | see git log (P1 commit) | `pytest -q` (SQLite, local); `docker compose exec
 P2 | see git log (P2 commit) | `pytest -q` (SQLite, local); `docker compose exec api pytest -q` (PostgreSQL); `alembic upgrade head` (0003); `pytest tests/test_restart.py`; `tms_setup probe-write` (sandbox B); `app.cli.ops reattempt` ×2 with `TMS_PROVIDER=http` (sandbox B); scorer; frontend; live-mode check; hygiene | Backend 110 passed / 0 failed on SQLite and 110 / 0 on PostgreSQL 16. Scorer 5 / 0. Frontend 3 / 0, build OK. Live-mode config exit 1; `fake_http` refused in live mode. | Probe on sandbox B: write 200 + `REATTEMPT_SCHEDULED` timeline entry; same key + same body → no new entry; same key + different body → original returned, change not applied; +4 days and Sunday → 422 `BAD_DATE`; bad slot → 422 `BAD_SLOT`. Ledger run 1 (correction): v1 morning superseded, v2 afternoon confirmed, 1 new remote `REATTEMPT_SCHEDULED`, 1 verified reply. Ledger run 2 (response discarded client-side after a real commit): `operation.unknown` → reconciled from the real timeline (1 new matching event, no resend) → SUCCEEDED, 1 verified reply. | Live fault injection into the hosted TMS is avoided by design; the restart gate runs on the fake TMS HTTP server. | P3 • evaluator routes and customer chat on the same service. |
 
 P3 | see git log (P3 commit) | `pytest -q` (SQLite); `docker compose exec api pytest -q` (PostgreSQL); `alembic upgrade head` (0004); `npm test`; `npm run build`; `tms_setup create-tenant` (fresh private tenant); `tools/eval_smoke.py` ×3 (evaluator path, browser path ×2) against `TMS_PROVIDER=http ENABLE_EVAL_ENDPOINTS=true`; live API-restart run; scorer; live-mode check; hygiene | Backend 173 passed / 0 failed on SQLite and 173 / 0 on PostgreSQL 16. Frontend 8 / 0, build OK. Scorer 5 / 0. Live-mode config exit 1. Dev stack with flag off: eval route → 404. | Fresh sandbox tenant, from outside the app through nginx: **evaluator path** Hinglish "Parso subah bhej do." → "24 December, Thursday, morning slot confirm kar doon?" → "Nahi, afternoon mein." → afternoon read-back → "Haan, sahi hai." → "24 December ka afternoon slot book ho gaya hai."; TMS read directly afterwards: `REATTEMPT_SCHEDULED`, next_attempt 2026-12-24 afternoon, 1 new event. **Browser path** (customer link, `/c/<token>` serves the SPA, view has no key or full AWB): English booking verified on the TMS, 1 new event. **Restart**: Hindi read-back, `docker compose restart api`, "हाँ" → booked, 1 new event. | Hindi/Tamil wording needs native review. Live STOP does not yet call TMS `/opt-out` (P5). | P4 • address, prepaid, refusal and the other outcomes in all four languages. |
+
+P4 | see git log (P4 commit) | `pytest -q` (SQLite); `docker compose exec api pytest -q` (PostgreSQL); `alembic upgrade head` (0005); `tms_setup probe-actions` (sandbox B); `tools/eval_smoke.py` ×4 live (address, Tamil prepaid, Hindi refusal → RTO, English no-promise / off-topic / reschedule); frontend; scorer; live-mode check; hygiene | Backend 210 passed / 0 failed on SQLite and 210 / 0 on PostgreSQL 16 (37 new P4 tests). Frontend 8 / 0. Scorer 5 / 0. Live-mode config exit 1. | Probe: `/address` → `ADDRESS_UPDATED`, `/payment-mode` → `PREPAID_PENDING` + TMS link + `PAYMENT_LINK_SENT`, `/rto` → `RTO_CONFIRMED`; same-key replays add nothing; 422 `NOT_SERVICEABLE` / `BAD_ADDRESS` / `BAD_MODE`. Four live evaluator conversations from outside the app, each with exactly 1 new remote timeline event read directly from the TMS: English address (5-digit PIN rejected, rest kept, 411021 verified) → `ADDRESS_UPDATED` with all 4 fields; Tamil prepaid → `PAYMENT_LINK_SENT`; Hindi "my brother may have ordered" → question only, then "वापस भेज दो" + "हाँ" → `RTO_CONFIRMED`; English free-delivery demand and cricket question → no write, then 1 reschedule. | Hindi/Tamil wording still needs native review. Rule-based interpretation; P7 replay measures coverage. | P5 • reminder + handoff, STOP → TMS opt-out, PII canaries. |
+
+### P4 details
+
+**Changed paths:** `backend/app/{actions,address,intent,policies,chat_flows}.py` (new),
+`backend/app/{operations,chat,nlu,templates,rules,models,services}.py`, `backend/app/tms/{fake,schemas}.py`,
+`backend/app/cli/tms_setup.py`, `backend/migrations/versions/0005_brand_policies.py`,
+`backend/tests/{test_p4_flows,test_infrastructure}.py`, `tools/eval_smoke.py`, `docs/tms-contract.md`, `README.md`.
+
+**Gate (playbook P4):** at least one successful action and one correction per language, with no unsupported or
+incomplete action reaching the write adapter.
+
+| Language | Successful action (test) | Correction (test) |
+|---|---|---|
+| English | Address after a bad PIN → `/address` with the exact 4 fields (`test_english_address_bad_pin_then_correction_keeps_the_rest`); also live | Landmark corrected after read-back → v2 written (`test_english_address_correction_creates_a_new_version`) |
+| Hinglish | COD → prepaid once, no payment claim, no URL (`test_hinglish_cod_switches_to_prepaid_once_and_never_claims_payment`) | Prepaid read-back corrected to "parso shaam" → only `/reattempt` written; P3 morning → afternoon |
+| Hindi | Doubt → question, then explicit return → `/rto` once (`test_hindi_uncertain_ownership_then_explicit_return`); also live | "कल सुबह" → "नहीं, शाम" → evening only (`test_hindi_reschedule_with_slot_correction`) |
+| Tamil | Playbook prepaid case with the exact read-back (`test_tamil_prepaid_playbook_case`); also live | "நாளை காலை" → "இல்லை, மாலை" → evening only (`test_tamil_reschedule_with_slot_correction`) |
+| Write-adapter guard | `test_incomplete_or_unsupported_actions_never_reach_the_write_adapter`: 10 cases (bare yes, date without slot, +4 days, 5-digit PIN, missing landmark, unserviceable PIN, doubt followed by yes, cashback, free delivery, refund), each with 0 TMS writes | PASS |
+
+**Challenge rows covered:** 05 (5 then 6 digits: rest kept, PIN lookup only on valid syntax), 06 (unserviceable
+PIN: no write, alternative then handoff), 08 (insult: polite close with the support contact, no mutation, later
+messages left for the desk), 10 (no free delivery, no policy change), 12 (PIN lookup timeout: address kept private,
+never presented as valid, handoff), 18 (prepaid disabled by brand: no mutation, including when disabled between
+read-back and yes), 19 (OTP and card number redacted from the stored transcript, logs and model), 20 (doubt → no RTO),
+21 (explicit confirmed return → one RTO), 30 (off-topic → redirect), 31 (landmark-only: merged, PIN re-verified,
+read back, written).
+
+**Model boundary:** an output with extra fields (URL, tool) is rejected by the schema. A valid suggestion still
+needs read-back and consent. Text containing digits or address words is never sent. The customer's name is
+replaced with `<NAME>`.
+
+**Decisions and assumptions:**
+- The landmark is stored without "near the" ("library"). The read-back lists it as its own part of the address.
+- A known-city list decides whether a trailing word is a city correction or a locality. Otherwise the city
+  from the feed is kept.
+- "No" after "do you still want it?" leads to the ownership/return question, never straight to RTO.
+- An insult closes the bot side of the conversation and leaves it to the desk.
+- Brand policy rows restrict actions. With no row, all actions are allowed. STOP cannot be disabled.
 
 ### P3 details
 

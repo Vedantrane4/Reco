@@ -66,6 +66,7 @@ class Shipment(_Model):
     payment_mode: str | None = None
     address: NdrAddress = Field(default_factory=NdrAddress)
     next_attempt: Any = None
+    payment_link: str | None = None
     opted_out: bool | None = None
     timeline: list[TimelineEntry] = Field(default_factory=list)
 

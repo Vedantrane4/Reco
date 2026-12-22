@@ -75,9 +75,9 @@ class FakeTenant:
 
 
 _WRITE_SUFFIXES = {"reattempt", "address", "payment-mode", "rto", "opt-out"}
-_EVENT_NAMES = {  # REATTEMPT_SCHEDULED confirmed live; the others are assumptions until their phase
-    "reattempt": "REATTEMPT_SCHEDULED", "address": "ADDRESS_UPDATED", "payment-mode": "PAYMENT_MODE_CHANGED",
-    "rto": "RTO_INITIATED", "opt-out": "OPTED_OUT",
+_EVENT_NAMES = {  # confirmed live except OPTED_OUT (P5)
+    "reattempt": "REATTEMPT_SCHEDULED", "address": "ADDRESS_UPDATED", "payment-mode": "PAYMENT_LINK_SENT",
+    "rto": "RTO_CONFIRMED", "opt-out": "OPTED_OUT",
 }
 
 
@@ -210,14 +210,21 @@ class FakeTMS:
             _, status, payload = tenant.idempotency[idem]
             call.outcome = "replayed"
             return httpx.Response(status, json=payload)
-        if action == "reattempt":
-            error = self._validate_reattempt(body)
-            if error:
-                call.outcome = "rejected"
-                return _error(422, error)
-        detail = json.dumps(body, sort_keys=True)
+        error = {"reattempt": self._validate_reattempt, "address": self._validate_address,
+                 "payment-mode": self._validate_mode}.get(action, lambda b: None)(body)
+        if error:
+            call.outcome = "rejected"
+            return _error(422, error)
         if action == "reattempt":
             detail = f"{body.get('date')} {body.get('slot')}: {body.get('note', '')}"
+        elif action == "address":
+            detail = f"{body.get('line1')}, {body.get('pincode')}"
+        elif action == "payment-mode":
+            detail = f"https://pay.fake-tms.invalid/{awb}"  # synthetic; the real TMS generates its own link
+        elif action == "rto":
+            detail = str((body or {}).get("reason", ""))
+        else:
+            detail = ""
         shipment.setdefault("timeline", []).append(
             {"at": self.clock.now().isoformat(timespec="milliseconds").replace("+00:00", "Z"),
              "event": _EVENT_NAMES[action], "detail": detail})
@@ -227,17 +234,32 @@ class FakeTMS:
         elif action == "opt-out":
             shipment["opted_out"] = True
         elif action == "payment-mode":
-            shipment["payment_mode"] = str(body.get("mode", "")).upper()
+            shipment["payment_mode"] = "PREPAID_PENDING"
+            shipment["payment_link"] = detail
         elif action == "address":
-            shipment["address"] = dict(body)
+            shipment["address"] = {k: body[k] for k in ("line1", "landmark", "city", "pincode")}
+        elif action == "rto":
+            shipment["status"] = "RTO_CONFIRMED"
         call.outcome = "committed"
         # Sandbox success body: a shipment summary.
         payload = {"awb": awb, "status": shipment.get("status"), "next_attempt": shipment.get("next_attempt"),
                    "address": shipment.get("address"), "payment_mode": shipment.get("payment_mode"),
-                   "payment_link": None, "opted_out": shipment.get("opted_out", False)}
+                   "payment_link": shipment.get("payment_link"), "opted_out": shipment.get("opted_out", False)}
         if idem:
             tenant.idempotency[idem] = ("", 200, payload)
         return httpx.Response(200, json=payload)
+
+    def _validate_address(self, body: Any) -> str | None:
+        keys = ("line1", "landmark", "city", "pincode")
+        if not isinstance(body, dict) or any(not str(body.get(k) or "").strip() for k in keys):
+            return "BAD_ADDRESS"
+        if not re.fullmatch(r"[0-9]{6}", str(body["pincode"])) or body["pincode"] not in self.serviceable_pincodes:
+            return "NOT_SERVICEABLE"
+        return None
+
+    @staticmethod
+    def _validate_mode(body: Any) -> str | None:
+        return None if isinstance(body, dict) and body.get("mode") == "prepaid" else "BAD_MODE"
 
     def _validate_reattempt(self, body: Any) -> str | None:
         from datetime import date as _date

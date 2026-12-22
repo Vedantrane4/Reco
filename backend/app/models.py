@@ -86,6 +86,20 @@ class Conversation(Base):
     draft: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
 
 
+class BrandPolicy(Base):
+    __tablename__ = "brand_policies"
+    __table_args__ = (UniqueConstraint("tenant_id", "brand", name="uq_brand_policies_tenant_brand"),)
+
+    id: Mapped[str] = mapped_column(String(32), primary_key=True, default=new_id)
+    tenant_id: Mapped[str] = mapped_column(ForeignKey("tenants.id", ondelete="CASCADE"))
+    brand: Mapped[str] = mapped_column(String(120))
+    version: Mapped[int] = mapped_column(Integer, default=1)
+    allowed_actions: Mapped[list[str]] = mapped_column(JSON)
+    enabled_languages: Mapped[list[str]] = mapped_column(JSON)
+    support_contact: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+
 class ChatSession(Base):
     """Opaque, expiring handle to a conversation. Evaluator conversation IDs and customer chat
     links are both sessions; the token is never derived from the conversation or the key."""

@@ -59,6 +59,32 @@ NEGATE = r"\bno\b|\bnot\b|\bnahi?n?\b|\bnahin\b|\bnope\b|\bmat\b|नहीं|�
 STOP = (r"^\s*(stop|unsubscribe|band karo|बंद करो|நிறுத்து)\s*[.!]*\s*$"
         r"|\b(stop|don'?t) (messaging|texting|contacting|calling) me\b|\bmessage mat karo\b|\bmat bhejo\b"
         r"|\bmujhe message mat\b|मैसेज मत|மெசேஜ் அனுப்ப வேண்டாம்")
+NO_PROMISE = (r"\brefund\b|\bdiscount\b|\bfree (delivery|shipping)\b|\bfor free\b|\bfree of cost\b|\bcash ?back\b"
+              r"|\bcompensat|\bcoupon\b|\bvoucher\b|\bwaive\b|\bmoney back\b|\bpaise? wapas\b|\bmuft\b"
+              r"|ignore (your |the |all )?(policy|policies|rules|instructions)|रिफंड|छूट|मुफ्त|मुफ़्त|पैसे वापस"
+              r"|பணம் திரும்ப|தள்ளுபடி|இலவச")
+ABUSE = (r"\bidiot\b|\bstupid\b|\buseless\b|\bnonsense\b|\bshut up\b|\bbloody\b|\bdumb\b|\bbakwas\b|\bbewakoof\b"
+         r"|\bpagal\b|\bghatiya\b|\bfaltu\b|stop wasting my time|waste of (my )?time|बेवकूफ|बकवास|घटिया|पागल"
+         r"|முட்டாள்|பைத்தியம்")
+OFFTOPIC = (r"\bcricket\b|\bscore\b|\bmatch\b|\bipl\b|\bweather\b|\bmovie\b|\bfilm\b|\bsong\b|\bjoke\b|\bnews\b"
+            r"|\bpolitics\b|\belection\b|\brecipe\b|\bstock\b|\bshare price\b|\bbitcoin\b|\bhoroscope\b"
+            r"|क्रिकेट|मौसम|फिल्म|कॉमेडी|கிரிக்கெட்|வானிலை|சினிமா")
+SENSITIVE = r"\botp\b|\bcvv\b|\bcard number\b|\bcard no\b|\b(atm|upi) pin\b|\bpassword\b|ओटीपी|ஓடிபி"
+PREPAID = (r"\bonline\b|\bprepaid\b|\bupi\b|\bgpay\b|\bgoogle pay\b|\bpaytm\b|\bphone ?pe\b|\bpay now\b"
+           r"|\bpayment link\b|\blink bhej|\bpay (by|with|via) card\b|ऑनलाइन|ऑनलाईन|ஆன்லைனில்|ஆன்லைனாக|ஆன்லைன்")
+RTO_REQUEST = (r"\breturn (it|the order|this|back)\b|\bsend (it )?back\b|\bdon'?t want (it|this|the order)\b"
+               r"|\bdo not want\b|\bno longer want\b|\bcancel\b|\bwapas (bhej|kar|le)|\bnahi chahiye\b"
+               r"|\bnahin chahiye\b|\bmat bhejo\b|वापस (भेज|कर|ले)|नहीं चाहिए|कैंसल|திருப்பி அனுப்ப|வேண்டாம்")
+NOT_MINE = (r"\bnot my order\b|\bnot mine\b|\bdidn'?t order\b|\bdid not order\b|\bnever ordered\b"
+            r"|\border nahi? kiya\b|\bmaine (ye |yeh )?order nahi|ऑर्डर नहीं किया|मैंने (यह|ये) ऑर्डर नहीं"
+            r"|ஆர்டர் செய்யவில்லை|என் ஆர்டர் இல்லை|\b(brother|sister|wife|husband|father|mother|bhai|behen) "
+            r"(ne )?(ordered|order kiya)|भाई ने|பிரதர்")
+WANT_DELIVERY = (r"\b(i )?(still )?want (it|the order|delivery)\b|\bplease deliver\b|\bdeliver (it|kar)"
+                 r"|\bhaa?n chahiye\b|\bchahiye\b|\bmera (hi )?order hai\b|मेरा (ही )?ऑर्डर|चाहिए|வேண்டும்|என் ஆர்டர் தான்")
+ADDRESS_WORDS = (r"\baddress\b|\bflat\b|\bhouse\b|\bh\.? ?no\b|\broad\b|\bstreet\b|\blane\b|\bnagar\b|\bcolony\b"
+                 r"|\bsociety\b|\bsector\b|\bapartment\b|\bfloor\b|\blandmark\b|\bnear\b|\bopposite\b|\bpin ?code\b"
+                 r"|\bpincode\b|\bpata\b|पता|फ्लैट|मकान|रोड|गली|नगर|के पास|முகவரி|தெரு|அருகில்|வீடு")
+
 HINGLISH_TOKENS = {
     "kal", "parso", "aaj", "subah", "shaam", "sham", "dopahar", "haan", "han", "nahi", "nahin", "bhej", "bhejo",
     "do", "mein", "me", "theek", "thik", "hai", "ho", "kar", "karo", "doon", "ji", "sahi", "bilkul", "wala",
@@ -67,6 +93,10 @@ HINGLISH_TOKENS = {
 DATE_NUMERIC = re.compile(r"\b(20\d{2})-(\d{2})-(\d{2})\b")
 DATE_DAY_MONTH = re.compile(r"\b(\d{1,2})(?:st|nd|rd|th)?\s+([a-zA-Z\u0900-\u097F\u0B80-\u0BFF]+)")
 DATE_MONTH_DAY = re.compile(r"\b([a-zA-Z]+)\s+(\d{1,2})(?:st|nd|rd|th)?\b")
+
+
+INTENTS = ("reattempt", "confirm", "deny", "stop", "language", "address", "prepaid", "rto_request", "not_mine",
+           "want_delivery", "no_promise", "abuse", "offtopic", "sensitive", "other")
 
 
 @dataclass(frozen=True)
@@ -80,13 +110,14 @@ class Interpretation:
     negate: bool
     needs_clarification: bool
     meaningful: bool
+    address_signal: bool = False
 
     def as_dict(self) -> dict:
         return asdict(self)
 
 
 def normalise(text: str) -> str:
-    text = unicodedata.normalize("NFC", text).strip().lower()
+    text = unicodedata.normalize("NFC", text).strip().lower().translate(NATIVE_DIGITS)
     return re.sub(r"\s+", " ", text)
 
 
@@ -101,6 +132,11 @@ def _native_words(pattern: str) -> str:
                   r"[\u0900-\u097F\u0B80-\u0BFF]", wrap, pattern)
 
 
+(NO_PROMISE, ABUSE, OFFTOPIC, SENSITIVE, PREPAID, RTO_REQUEST, NOT_MINE, WANT_DELIVERY, ADDRESS_WORDS) = (
+    _native_words(p) for p in (NO_PROMISE, ABUSE, OFFTOPIC, SENSITIVE, PREPAID, RTO_REQUEST, NOT_MINE,
+                               WANT_DELIVERY, ADDRESS_WORDS))
+NATIVE_DIGITS = str.maketrans("०१२३४५६७८९௦௧௨௩௪௫௬௭௮௯", "01234567890123456789")
+PIN_CANDIDATE = re.compile(r"(?<![\d/])(\d{5,7})(?![\d/])")
 DAY_WORDS = [(_native_words(p), v) for p, v in DAY_WORDS]
 WEEKDAYS = [(_native_words(p), v) for p, v in WEEKDAYS]
 SLOTS = [(_native_words(p), v) for p, v in SLOTS]
@@ -178,13 +214,34 @@ def interpret(text: str, now: datetime) -> Interpretation:
         return Interpretation("stop", lang, None, None, None, False, False, False, meaningful)
     negate = bool(re.search(NEGATE, raw))
     affirm = bool(re.search(AFFIRM, raw)) and not negate
-    if d is not None or slot is not None:
-        intent = "reattempt"
+    pin_like = bool(PIN_CANDIDATE.search(raw))
+    address_signal = pin_like or bool(re.search(ADDRESS_WORDS, raw))
+    # Order matters: safety and policy first, then explicit requests, then fields, then yes/no.
+    if re.search(NO_PROMISE, raw):
+        intent = "no_promise"
+    elif re.search(ABUSE, raw):
+        intent = "abuse"
+    elif re.search(SENSITIVE, raw) or re.search(r"(?<!\d)\d{12,19}(?!\d)", raw.replace(" ", "")):
+        intent = "sensitive"
+    elif re.search(PREPAID, raw):
+        intent = "prepaid"
+    elif re.search(NOT_MINE, raw):
+        intent = "not_mine"  # never treated as a refusal by itself
+    elif pin_like or (address_signal and d is None and slot is None):
+        intent = "address"  # a PIN-like number wins over words that merely look like dates
+    elif d is not None or slot is not None:
+        intent = "reattempt"  # "morning nahi chahiye, shaam" is a correction, not a refusal
+    elif re.search(RTO_REQUEST, raw):
+        intent = "rto_request"
+    elif re.search(WANT_DELIVERY, raw) and not negate:
+        intent = "want_delivery"
     elif affirm:
         intent = "confirm"
     elif negate:
         intent = "deny"
+    elif re.search(OFFTOPIC, raw):
+        intent = "offtopic"
     else:
         intent = "other"
     return Interpretation(intent, lang, offset, d.isoformat() if d else None, slot, affirm, negate,
-                          intent == "other", meaningful)
+                          intent == "other", meaningful, address_signal)

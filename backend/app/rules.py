@@ -12,7 +12,7 @@ from app.clock import to_ist
 
 SLOTS = ("morning", "afternoon", "evening")
 HORIZON_DAYS = 3
-SUPPORTED_ACTIONS = frozenset({"reattempt"})  # P2; other actions are added with their phase
+SUPPORTED_ACTIONS = frozenset({"reattempt", "address", "prepaid", "rto"})  # opt-out arrives in P5
 DEFAULT_ALLOWED_ACTIONS = frozenset({"reattempt", "address", "prepaid", "rto", "opt_out"})
 
 
